@@ -1,0 +1,3867 @@
+// ==UserScript==
+// @name         Grepolis Advanced Attack Planner V2
+// @author       Krideri
+// @version      1.2.3
+// @description  Adds travel times to the Attack Planner, marks which cities make your time limit, and fills the planner form for the cities you pick. Also shows the selected cities as cards (forum code or image), plan shortcuts and an edit-icon toggle in the attack windows, a Simulator button in conquest reports, and a sound alert when a planned attack is due.
+// @match        *://*.grepolis.com/game/*
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      gpnl.innogamescdn.com
+// @connect      innogamescdn.com
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // With a userscript grant the script runs in a sandbox, where `window` is not the page's own. The game's
+  // objects (ITowns, GameData, HelperTown ...) are read from the page's real window instead.
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  const VERSION = '1.2.3';
+
+  /** The planner window where troops are filled in. The game has other windows with the same
+   *  .attack_planner class (the plans and attacks lists); only the one with the city lists counts. */
+  function findPlanner() {
+    for (const r of document.querySelectorAll('.attack_planner')) {
+      if (r.querySelector('.units_info') && r.querySelector('.town_info') && r.querySelector('.dd_town_groups')) return r;
+    }
+    return null;
+  }
+  const STORE = 'apRangeManager.v2';
+  const DEFAULTS = {
+    mode: 'max',                                  // 'max' = max travel time, 'arrive' = arrive by clock time
+    time: '',
+    route: 'auto',                                // 'auto' = sea when the city is on another island than the target
+    excluded: [],
+    anchorMax: 1,                                 // stacks this small count as anchors
+    sort: 'fast',                                 // cards order: 'fast' = fastest first, 'slack' = closest to the deadline
+    late: 'show',                                 // 'hide' = leave cities that miss the deadline out of the cards
+    timesOnly: false,                             // forum code: travel times only, no troops
+    type: 'attack',                               // command type every Fill selects: 'attack' or 'support'
+    hideEdit: true,                               // Aanvallen tab: hide the edit icons of the listed attacks
+    plans: [],                                    // names of the attack plans, for the shortcuts in the title bar
+    layout: 'cards',                              // cards window: 'cards' (grid of cards) or 'slides' (one full-width row per city)
+    boostAvail: false,                            // the player has the accelerator: cities that only make it with +30% still count
+    boostIds: [],                                 // city ids with the movement accelerator (+30% speed) switched on
+    sound: 'sound1',                              // alert for a planned attack: 'off', 'sound1', 'sound2' or 'sound3'
+    volume: 20,                                   // alert volume 0-100
+  };
+
+  function load() {
+    try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) { return {}; }
+  }
+  function save() {
+    try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) { /* ignore */ }
+  }
+  const state = Object.assign({}, DEFAULTS, load());
+
+  // ---------- diagnostics ----------
+  // A rolling log of what Fill / scan / repair do, plus a snapshot of the planner list whenever something goes wrong.
+  // Click the version number in the planner panel to copy the report, then paste it where the bug is reported.
+  const diag = { lines: [], t0: Date.now(), fills: 0, fillFails: 0, rescans: 0, blanks: 0 };
+  function dlog(ev, data) {
+    let txt = '';
+    try { txt = data === undefined ? '' : ' ' + JSON.stringify(data); } catch (e) { txt = ' (unprintable)'; }
+    diag.lines.push(((Date.now() - diag.t0) / 1000).toFixed(2) + 's ' + ev + txt);
+    if (diag.lines.length > 500) diag.lines.shift();
+  }
+  /** What the planner list looks like right now. */
+  function snap(tag) {
+    try {
+      const root = findPlanner();
+      if (!root) { dlog('snap ' + tag, { planner: false }); return; }
+      const sc = listScroller(root);
+      const input = root.querySelector('.txt_search_in_towns input');
+      const selected = Array.from(root.querySelectorAll('.units_info .helper_row.selected'))
+        .map(r => r.dataset.town_id + (openRow(r.dataset.town_id) ? ':open' : ':closed'));
+      dlog('snap ' + tag, {
+        search: input ? input.value : null,
+        scroll: sc ? [Math.round(sc.scrollTop), sc.scrollHeight, sc.clientHeight] : null,
+        scVisibility: sc ? (sc.style.visibility || '') : null,
+        rows: root.querySelectorAll('.units_info .helper_row').length,
+        rowsWithUnits: root.querySelectorAll('.units_info .helper_row .units_box').length,
+        blank: listLooksBlank(root),
+        selected,
+        filling, scanning,
+        cache: cache.size, done: doneIds.size, skipped: skipIds.size, lastFilled: lastFilledId,
+      });
+    } catch (e) { dlog('snap error', { e: String(e) }); }
+  }
+  function diagReport() {
+    const root = findPlanner();
+    const head = [
+      'Attack planner diagnostic report',
+      'script v' + VERSION + ' | ' + new Date().toISOString(),
+      'browser: ' + navigator.userAgent,
+      'screen: ' + innerWidth + 'x' + innerHeight + ' | planner open: ' + !!root + ' | cities read: ' + cache.size,
+      'run() passes: ' + (diag.runs || 0) + ' | total ' + Math.round(diag.runMs || 0) + ' ms | slowest ' + Math.round(diag.runMax || 0) + ' ms',
+      'fills: ' + diag.fills + ' (failed ' + diag.fillFails + ') | rescans: ' + diag.rescans + ' | blank lists seen: ' + diag.blanks,
+      '--- log (seconds since the page loaded) ---',
+    ];
+    return head.concat(diag.lines).join('\n');
+  }
+  async function copyDiagReport() {
+    snap('report');
+    const text = diagReport();
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { /* fall back below */ }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+        document.body.appendChild(ta); ta.select();
+        ok = document.execCommand('copy'); ta.remove();
+      } catch (e) { /* ignore */ }
+    }
+    toast(ok ? 'Diagnostic report copied (' + diag.lines.length + ' lines). Paste it in your bug report.'
+             : 'Could not copy the report. Open the browser console (F12) and look for [planner report].', ok, 6000);
+    if (!ok) console.log('[planner report]\n' + text);
+  }
+
+  // ---------- sound alert for planned attacks ----------
+  // Plays a sound when the game reports a planned attack (notification type 'planed_attack'). Based on the
+  // "Grepolis Attack Planner Sound Alert" script by jp1102. It listens to the game's own notification
+  // responses (/game/notify?action=fetch), so it makes no requests of its own; the sound files are the game's
+  // own, loaded from its CDN by the browser the way the game loads them. Needs one click or key press on
+  // the page after loading (browser autoplay rule), which the Test button also counts as.
+  const SOUNDS = {
+    sound1: 'https://gpde.innogamescdn.com/audio/effects/000001_Angriff_Version_01.ogg',
+    sound2: 'https://gpzz.innogamescdn.com/audio/click/005009_Gold_kaufen_Version_01.ogg',
+    sound3: 'https://gpzz.innogamescdn.com/audio/effects/003010_Premium_Version_02.ogg',
+  };
+  const alertSound = new Audio();
+  alertSound.preload = 'auto';
+  let audioUnlocked = false;
+
+  /** Applies the chosen sound and volume. The slider is squared, so the quiet end has fine steps. */
+  function applySound() {
+    const vol = Math.min(100, Math.max(0, Number(state.volume) || 0));
+    alertSound.volume = Math.pow(vol / 100, 2);
+    const url = SOUNDS[state.sound];
+    if (!url) {
+      if (alertSound.getAttribute('src')) { alertSound.pause(); alertSound.removeAttribute('src'); alertSound.load(); }
+    } else if (alertSound.src !== url) {
+      alertSound.src = url;
+      alertSound.load();
+    }
+  }
+  function playAlert() {
+    if (!audioUnlocked || !SOUNDS[state.sound]) return;
+    alertSound.currentTime = 0;
+    alertSound.play().catch(err => console.warn('[planner script] sound failed:', err));
+  }
+  function unlockAudio() {
+    if (audioUnlocked || !SOUNDS[state.sound]) return;
+    alertSound.muted = true;
+    alertSound.play().then(() => {
+      alertSound.pause();
+      alertSound.currentTime = 0;
+      alertSound.muted = false;
+      audioUnlocked = true;
+    }).catch(() => { alertSound.muted = false; });
+  }
+  document.addEventListener('click', unlockAudio, true);
+  document.addEventListener('keydown', unlockAudio, true);
+  applySound();
+
+  const seenNotifications = new Set();
+  let notifyInitialised = false;
+  function processNotify(data) {
+    const list = data && data.json && data.json.notifications;
+    if (!Array.isArray(list)) return;
+    if (!notifyInitialised) {                     // what is already waiting when the page loads is not new
+      list.forEach(n => { if (n.id !== undefined) seenNotifications.add(n.id); });
+      notifyInitialised = true;
+      return;
+    }
+    list.forEach(n => {
+      if (n.type !== 'planed_attack' || seenNotifications.has(n.id)) return;
+      seenNotifications.add(n.id);
+      if (seenNotifications.size > 500) seenNotifications.delete(seenNotifications.values().next().value);
+      playAlert();
+    });
+  }
+  function isNotifyUrl(url) {
+    try {
+      const u = new URL(url, location.href);
+      return u.pathname === '/game/notify' && u.searchParams.get('action') === 'fetch';
+    } catch (e) { return false; }
+  }
+
+  // Listen to the page's own requests. In Firefox a sandboxed script must export functions into the page.
+  (function hookNotifications() {
+    try {
+      const exp = fn => (typeof exportFunction === 'function' ? exportFunction(fn, pageWin, { allowCrossOriginArguments: true }) : fn);
+      const XP = pageWin.XMLHttpRequest.prototype;
+      const origOpen = XP.open, origSend = XP.send;
+      const watched = new WeakSet();
+      XP.open = exp(function (method, url, ...rest) {
+        try { if (isNotifyUrl(url)) watched.add(this); } catch (e) { /* ignore */ }
+        return origOpen.call(this, method, url, ...rest);
+      });
+      XP.send = exp(function (...args) {
+        if (watched.has(this)) {
+          this.addEventListener('load', exp(function () {
+            try { processNotify(JSON.parse(this.responseText)); } catch (e) { /* not JSON */ }
+          }));
+        }
+        return origSend.apply(this, args);
+      });
+      const origFetch = pageWin.fetch;
+      if (typeof origFetch === 'function') {
+        pageWin.fetch = exp(function (...args) {
+          const p = origFetch.apply(this, args);
+          try {
+            const first = args[0];
+            if (isNotifyUrl(first && first.url ? first.url : first)) {
+              p.then(r => r.clone().json()).then(processNotify).catch(() => {});
+            }
+          } catch (e) { /* ignore */ }
+          return p;
+        });
+      }
+    } catch (e) {
+      console.warn('[planner script] sound alert could not listen to the game:', e);
+    }
+  })();
+
+  const cache = new Map();    // town id -> latest data seen for that city (the planner only renders visible rows)
+  const checked = new Set();  // town ids ticked for the cards view
+  const target = { id: null, name: '' };            // the planner's target town, for the forum header
+  const doneIds = new Set();              // cities whose command was added (for the "fill next" bar)
+  const skipIds = new Set();              // cities passed over with Skip: not offered again by "Fill next"
+  let lastFilledId = null;                // the last city filled; "Fill next" carries on after it in the card order
+  let pending = null;                     // { id, kind }: the city just filled, waiting for the add button
+  let lastKind = 'main';                  // 'main' or the anchor unit id of the last Fill; the next city follows it
+  let queueIds = [];                      // city ids in the order the cards are shown
+  let warnedLegacy = false;
+  let lastRoot = null, lastGroup = null;  // used to drop selections when the list changes
+
+  // ---------- pure helpers (easy to test in isolation) ----------
+
+  /** "HH:MM:SS" or "MM:SS" -> seconds, null if invalid */
+  function parseDuration(str) {
+    const parts = String(str).trim().split(':').map(Number);
+    if (!parts.length || parts.length > 3 || parts.some(n => !Number.isFinite(n) || n < 0)) return null;
+    return parts.reduce((acc, n) => acc * 60 + n, 0);
+  }
+
+  /** clock input "HH:MM:SS" or "HH:MM" -> seconds since midnight, null if invalid */
+  function parseClock(str) {
+    const parts = String(str).trim().split(':').map(Number);
+    if (parts.length < 2 || parts.length > 3 || parts.some(n => !Number.isFinite(n) || n < 0)) return null;
+    const [h, m, s = 0] = parts;
+    return h * 3600 + m * 60 + s;
+  }
+
+  /** Travel time with the movement accelerator applied. The game lists times without it, so with +30% speed
+   *  a trip takes 1/1.3 of the listed time. */
+  const BOOST_PCT = 30;
+  const isBoosted = id => id != null && Array.isArray(state.boostIds) && state.boostIds.includes(String(id));
+  // Measured against the game's own travel simulator (same target, boost off and on, 11 unit types): the
+  // boost shortens only the part of a trip beyond a fixed 225 s. boosted = 225 + (time - 225) / 1.3, which
+  // matches the simulator to within a second for every unit.
+  const BOOST_FIXED = 225;
+  // Sirens: every siren sent along speeds the naval units up by 2%, up to 50 sirens (more does nothing). Measured
+  // with 10, 20 and 50 sirens; it multiplies with the accelerator (50 sirens + boost = 1.3 x 2.0) and leaves the
+  // same fixed 225 s alone.
+  const SIREN_PCT = 2, SIREN_MAX = 50;
+  const sirenFactor = n => 1 + SIREN_PCT / 100 * Math.min(Math.max(n || 0, 0), SIREN_MAX);
+  /** Sirens that travel with the group (the ones whose icon is not switched off in the strip). */
+  const sirenCount = units => units.reduce((t, u) => t + (u.id === 'siren' && !state.excluded.includes(u.id) ? (u.amount || 0) : 0), 0);
+  // Sirens sent per city, set by clicking the siren stack in a card (kept until Refresh/Clear). Absent = all of them.
+  const sirenSend = new Map();
+  /** The city with its siren stack cut to the chosen amount. The cards, the travel times, Fill and the forum code
+   *  all work from this copy; `stock` keeps what the city really has. */
+  function withSirens(c) {
+    const want = sirenSend.get(String(c.id));
+    if (want == null || !c.units.some(u => u.id === 'siren')) return c;
+    return Object.assign({}, c, {
+      units: c.units.map(u => {
+        if (u.id !== 'siren') return u;
+        const stock = u.stock != null ? u.stock : u.amount;
+        return Object.assign({}, u, { stock, amount: Math.max(1, want) });
+      }),
+    });
+  }
+
+  /** One unit's travel time with the accelerator and the sirens applied. */
+  function travelSeconds(u, boost, sirens) {
+    const k = (boost ? 1 + BOOST_PCT / 100 : 1) * (NAVAL.includes(u.id) ? sirenFactor(sirens) : 1);
+    return k === 1 || !(u.seconds > BOOST_FIXED) ? u.seconds : Math.round(BOOST_FIXED + (u.seconds - BOOST_FIXED) / k);
+  }
+
+  const pad = n => String(n).padStart(2, '0');
+  function fmtDuration(sec) {
+    return pad(Math.floor(sec / 3600)) + ':' + pad(Math.floor(sec / 60) % 60) + ':' + pad(sec % 60);
+  }
+  /** HH:MM:SS from a Date whose UTC fields hold wall-clock time (see "game clock" below). */
+  function fmtClock(date) {
+    return pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes()) + ':' + pad(date.getUTCSeconds());
+  }
+
+  // Unit classes. By sea, land units ride on transport boats, so only the boats set the pace.
+  // Over land, ships are irrelevant. Flying units are counted on both routes (my understanding
+  // of how they travel; adjust the list if your world behaves differently).
+  const NAVAL = ['attack_ship', 'trireme', 'bireme', 'demolition_ship', 'colonize_ship',
+    'big_transporter', 'small_transporter', 'sea_monster', 'siren'];
+  const FLYING = ['manticore', 'harpy', 'pegasus', 'griffin'];
+
+  function counts(unitId, route) {
+    if (FLYING.includes(unitId)) return true;
+    return route === 'sea' ? NAVAL.includes(unitId) : !NAVAL.includes(unitId);
+  }
+
+  /** Decoded data of a gp_town_link href (#base64 JSON), or null. */
+  function linkData(link) {
+    try { return JSON.parse(atob((link.getAttribute('href') || '').replace(/^#/, ''))); } catch (e) { return null; }
+  }
+
+  /** Island coordinates from a gp_town_link (ix/iy), or null. */
+  function islandOf(link) {
+    const data = linkData(link);
+    return data && Number.isFinite(data.ix) && Number.isFinite(data.iy) ? data.ix + ',' + data.iy : null;
+  }
+
+  /** Town id from a gp_town_link, or null. */
+  function townIdOf(link) {
+    const data = linkData(link);
+    return data && Number.isFinite(data.id) ? data.id : null;
+  }
+
+  /** 'sea' or 'land' for one city. Auto: same island as the target = land, otherwise sea. */
+  function routeFor(townIsland, targetIsland) {
+    if (state.route === 'sea' || state.route === 'land') return state.route;
+    if (!townIsland || !targetIsland) return 'sea';
+    return townIsland === targetIsland ? 'land' : 'sea';
+  }
+
+  /** Auto only, for a city on the target's island: by land is the default, but when its boats can carry the
+   *  troops and the sea trip is quicker (slow siege units ride faster ships), the city goes by sea. A city
+   *  that has ships but nothing that can go over land also goes by sea. */
+  function autoRoute(route, stock, id) {
+    if (state.route !== 'auto' || route !== 'land') return route;
+    const landOpt = cityOptions({ id, units: stock, route: 'land' }, state.anchorMax, null)[0];
+    const seaOpt = cityOptions({ id, units: stock, route: 'sea' }, state.anchorMax, null)[0];
+    if (!seaOpt) return route;
+    if (!landOpt) return 'sea';
+    const carries = !seaOpt.carry || seaOpt.carry.short === 0;
+    return seaOpt.seconds < landOpt.seconds && carries ? 'sea' : route;
+  }
+
+  // ---------- game clock ----------
+  // "Arrive by" times are in the world's server time, not in your PC's time zone. Wall-clock times are
+  // therefore kept as a Date whose UTC fields hold the server's clock fields (so no time-zone maths).
+  // Where the server clock comes from, best first: the clock shown in the game's own top bar (read from
+  // the page), the game's clock data, and as a last resort the PC clock. Nothing here asks the server for
+  // anything; it only reads what the page already has.
+
+  const clock = { offsetMs: -new Date().getTimezoneOffset() * 60000, src: 'pc', el: null, lastScan: 0 };
+
+  /** Pieces of a server clock text like "02:10:30 30/11/2026": time, plus the date when it is shown. */
+  function parseServerText(text) {
+    const t = /(\d{1,2}):(\d{2}):(\d{2})/.exec(String(text));
+    if (!t) return null;
+    const dmy = /(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})/.exec(text);
+    const ymd = /(\d{4})-(\d{2})-(\d{2})/.exec(text);
+    const out = { h: +t[1], m: +t[2], s: +t[3], y: null, mo: null, d: null };
+    if (dmy) { out.d = +dmy[1]; out.mo = +dmy[2]; out.y = +dmy[3]; }
+    else if (ymd) { out.y = +ymd[1]; out.mo = +ymd[2]; out.d = +ymd[3]; }
+    return out;
+  }
+
+  /** Wall-clock ms for parsed clock pieces. Without a date, the day closest to the PC's day is used. */
+  function wallMsOf(p, nowWall) {
+    if (p.y != null) return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.m, p.s);
+    const day = Math.floor(nowWall / 86400000) * 86400000;
+    const tod = (p.h * 3600 + p.m * 60 + p.s) * 1000;
+    return [-1, 0, 1].map(k => day + k * 86400000 + tod).sort((a, b) => Math.abs(a - nowWall) - Math.abs(b - nowWall))[0];
+  }
+
+  function findClockEl() {
+    const sel = '.server_time_area, #server_time, [class*="server_time"], [class*="servertime"]';
+    for (const el of document.querySelectorAll(sel)) if (parseServerText(el.textContent)) return el;
+    return null;
+  }
+
+  /** Re-read the game's server clock. Cheap; called on every update. */
+  function syncClock() {
+    const pcWall = Date.now() - new Date().getTimezoneOffset() * 60000;
+    try {
+      if ((!clock.el || !clock.el.isConnected) && Date.now() - clock.lastScan > 1500) {
+        clock.lastScan = Date.now();
+        clock.el = findClockEl();
+      }
+      if (clock.el && clock.el.isConnected) {
+        const p = parseServerText(clock.el.textContent);
+        if (p) {
+          // The display shows whole seconds, so the real time is about half a second later.
+          clock.offsetMs = wallMsOf(p, pcWall) + 500 - Date.now();
+          clock.src = 'page';
+          return;
+        }
+      }
+      const now = Number(pageWin.Timestamp && pageWin.Timestamp.now && pageWin.Timestamp.now());
+      const off = Number(pageWin.Game && pageWin.Game.server_gmt_offset);
+      if (Number.isFinite(now) && now > 1e9 && Number.isFinite(off)) {
+        clock.offsetMs = (now + off) * 1000 - Date.now();
+        clock.src = 'data';
+        return;
+      }
+    } catch (e) { /* fall back to the PC clock */ }
+    clock.offsetMs = -new Date().getTimezoneOffset() * 60000;
+    clock.src = 'pc';
+  }
+
+  /** Server wall-clock "now" in ms (UTC fields = the server's clock fields). */
+  const wallNow = () => Date.now() + clock.offsetMs;
+
+  /** Current limit as { remaining (seconds), arrive (wall-clock Date|null) } or null. */
+  function currentLimit() {
+    if (!state.time.trim()) return null;
+    if (state.mode === 'max') {
+      const s = parseDuration(state.time);
+      return s == null ? null : { remaining: s, arrive: null };
+    }
+    const s = parseClock(state.time);
+    if (s == null) return null;
+    const now = wallNow();
+    let at = Math.floor(now / 86400000) * 86400000 + (s % 86400) * 1000;
+    if (at <= now) at += 86400000;      // already passed today: tomorrow
+    return { remaining: (at - now) / 1000, arrive: new Date(at) };
+  }
+
+  // ---------- reading the planner DOM ----------
+
+  /** Units for one city row. Uses typed amounts if any were entered in that row, else everything present.
+   *  With ignoreTyped, always the full stock of the city (what the cards and Fill planner work from). */
+  function readUnits(box, ignoreTyped) {
+    const typed = {};
+    box.querySelectorAll('.textboxes_row .textbox[data-unitid] input').forEach(input => {
+      const unit = input.closest('.textbox').dataset.unitid;
+      const raw = input.value.trim();
+      if (/^max$/i.test(raw)) typed[unit] = 1;
+      else if (parseInt(raw, 10) > 0) typed[unit] = parseInt(raw, 10);
+    });
+    const useTyped = !ignoreTyped && Object.keys(typed).length > 0;
+
+    const units = [];
+    box.querySelectorAll('td.duration[data-unitid]').forEach(td => {
+      const id = td.dataset.unitid;
+      const seconds = parseDuration(td.textContent);
+      if (seconds == null) return;
+      const amount = useTyped ? (typed[id] || 0) : (parseInt(td.dataset.totalamount, 10) || 0);
+      units.push({ id, seconds, amount });
+    });
+    return units;
+  }
+
+  // ---------- UI ----------
+
+  function injectStyle() {
+    if (document.getElementById('apm-rm-style')) return;
+    const css = `
+      /* An older copy of this script (class names starting with ap-) may still be installed. It keeps its own
+         tick list, so its boxes would fight with these: hide its UI and undo its dimming. */
+      .ap-rm-panel, .ap-badge, .ap-cb, .gp_sim_wrap { display:none !important; }
+      .ap-late { opacity:1 !important; }
+      .apm-rm-panel { position:absolute; left:0; right:0; bottom:0; z-index:50; box-sizing:border-box;
+        display:grid; grid-template-columns:auto minmax(0,1fr); grid-template-rows:26px auto;
+        column-gap:8px; row-gap:0; align-items:center; padding:3px 8px;
+        background:#f3deaa; color:#3b2a0f; border-top:2px solid #c0a368;
+        font:11px/1.3 Verdana,sans-serif; }
+      .apm-rm-panel .dropdown { cursor:pointer; }
+      .apm-rm-controls { grid-column:1; grid-row:1; display:flex; align-items:center; gap:6px; }
+      .apm-rm-actions { grid-column:1; grid-row:2; display:flex; align-items:center; gap:4px; }
+      .apm-rm-right { grid-column:2; grid-row:1 / span 2; align-self:start; display:flex; flex-wrap:wrap;
+        align-content:flex-start; align-items:center; gap:4px 2px; padding-top:2px; min-width:0; }
+      .apm-rm-chips { display:contents; }
+      .apm-rm-boost { width:45px; height:45px; zoom:.55; flex:none; margin-left:2px; cursor:pointer; opacity:.4; box-sizing:border-box;
+        border:2px solid transparent; border-radius:50%; }
+      .apm-rm-boost:hover { opacity:.8; }
+      .apm-rm-boost.on { opacity:1; border-color:#2f9a2f; }
+      .apm-rm-chip { width:22px; height:22px; overflow:hidden; cursor:pointer; border:1px solid #8a6a2c; }
+      .apm-rm-chip .unit_icon40x40 { transform:scale(.55); transform-origin:0 0; pointer-events:none; }
+      .apm-rm-chip.off { opacity:.35; border-color:#a33; }
+      .apm-rm-status { margin-left:auto; padding-left:8px; white-space:nowrap; font-weight:bold; }
+      .apm-rm-ver { opacity:.55; font-size:9px; white-space:nowrap; }
+      .apm-rm-clock { font-size:10px; white-space:nowrap; padding-left:6px; }
+      .apm-rm-clock.pc { color:#9a2222; font-weight:bold; }
+      .apm-rm-ver.warn { opacity:1; color:#9a2222; font-weight:bold; font-size:10px; }
+      .apm-rm-list { position:fixed; z-index:100004; background:#f9e9bd; border:1px solid #8a6a2c;
+        box-shadow:0 2px 6px rgba(0,0,0,.45); font:11px Verdana,sans-serif; color:#3b2a0f; }
+      .apm-rm-list div { padding:3px 10px; cursor:pointer; white-space:nowrap; }
+      .apm-rm-list div:hover, .apm-rm-list div.sel { background:#e3c77d; }
+      .apm-badge { position:absolute; right:4px; bottom:2px; padding:0 4px; border-radius:3px;
+        font:bold 10px/14px Verdana,sans-serif; background:#ddd; color:#222; }
+      .apm-badge.ok { background:#3c9a3c; color:#fff; }
+      .apm-badge.late { background:#a33; color:#fff; }
+      .apm-badge.apm-auto { background:#2a6fb5; color:#fff; }
+      .apm-badge.apm-empty { background:#d9730d; color:#fff; }
+      .apm-badge.apm-top { top:2px; bottom:auto; right:20px; }
+      .apm-late { opacity:.4; }
+      .apm-cb { position:absolute; right:3px; top:3px; margin:0; cursor:pointer; }
+      .apm-ov { position:fixed; top:0; left:0; right:0; bottom:0; z-index:100001; background:rgba(0,0,0,.6);
+        display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; }
+      .apm-ov-panel { display:flex; flex-direction:column; width:max-content; max-width:96vw;
+        border:2px solid #c0a368; background:#d8b97a; }
+      .apm-ov-panel.apm-framed { border:0; }
+      .apm-ov-frame { display:block; width:max-content; max-width:96vw; box-sizing:border-box; background:#3a2b18;
+        border:3px solid #8a6a2c; border-radius:4px;
+        box-shadow:0 0 0 1px #1a1209, inset 0 0 0 1px #e1c785, 0 4px 18px rgba(0,0,0,.7); }
+      .apm-ov-title { position:relative; box-sizing:border-box; height:30px; display:flex; align-items:center;
+        justify-content:space-between; padding:0 6px 0 10px; color:#f4e6bd; background-color:#3b2a16;
+        background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' seed='4'/><feColorMatrix values='0 0 0 0 .13  0 0 0 0 .09  0 0 0 0 .04  0 0 0 .75 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"),
+          linear-gradient(#4d3920,#2c1f10);
+        border-bottom:2px solid #a8864a; font:bold 12px Verdana,sans-serif; text-shadow:1px 1px 1px #000; }
+      .apm-ov-title .x { display:flex; align-items:center; justify-content:center; width:24px; height:20px; cursor:pointer;
+        color:#fff; background:linear-gradient(#2b2118,#120d07); border:1px solid #c0a368; border-radius:2px;
+        font:bold 12px Verdana,sans-serif; text-shadow:none; }
+      .apm-ov-title .x:hover { background:linear-gradient(#5a4528,#2b2118); }
+      .apm-ov-panel .apm-min-strip { display:none; align-items:center; justify-content:space-between; gap:12px;
+        min-width:280px; box-sizing:border-box; padding:6px 10px; background:#f3deaa; color:#3a2b18; font:bold 12px Verdana,sans-serif; }
+      .apm-ov-panel.apm-minimized > :not(.apm-min-strip) { display:none !important; }
+      .apm-ov-panel.apm-minimized > .apm-min-strip { display:flex !important; }
+      html.apm-cards-hidden .ui-dialog:has(.apm-ov-panel), html.apm-cards-hidden .apm-ov { display:none !important; }
+      .apm-ov-panel.apm-native { max-width:calc(100vw - 60px); border:0; }
+      .apm-ov-hint.apm-native-hint { width:0; min-width:100%; box-sizing:border-box; padding:6px 10px; background:#f3deaa;
+        border-top:1px solid #8a6a2c; color:#3b2a0f; }
+      .apm-ov-scroll { max-height:52vh; overflow:auto; background:#d8b97a; }
+      .apm-ov-totals { display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:6px 8px; background:#f3deaa;
+        border-top:1px solid #8a6a2c; color:#3b2a0f; font:11px Verdana,sans-serif; }
+      .apm-ov-totals-label { margin-right:6px; font-weight:bold; }
+      .apm-ov-foot { padding:6px 8px; background:#f3deaa; border-top:1px solid #8a6a2c; color:#3b2a0f; }
+      .apm-ov-drop { margin-top:6px; }
+      .apm-ov-drop .apm-ov-bar { margin-bottom:6px; }
+      .apm-spacer { flex:1 1 auto; }
+      .apm-ov-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }
+      .apm-hidden-note { font:10px Verdana,sans-serif; opacity:.8; white-space:nowrap; }
+      .apm-none { grid-column:1 / -1; padding:24px; font:12px Verdana,sans-serif; color:#3b2a0f; }
+      .apm-carry { color:#9a2222; font-size:9px; margin:0 0 3px; }
+      .apm-carry.unsure { color:#7a6a4a; }
+      .apm-card.done { opacity:.55; }
+      .apm-ov-panel.slides { width:min(96vw, 880px); }
+      .apm-sheet.slides { display:flex; flex-direction:column; gap:6px; width:auto; }
+      .apm-card.slide { width:auto; display:grid; grid-template-columns:150px 1fr 260px; align-items:center; padding:0; }
+      .apm-card.slide .apm-card-head { margin:0; align-self:stretch; align-items:center; padding:4px 8px; }
+      .apm-card.slide .apm-times { margin:0; padding:4px 8px; }
+      .apm-slide-units { display:flex; flex-wrap:wrap; align-items:center; gap:3px; padding:4px 8px; }
+      .apm-slide-units .apm-grid { display:contents; }
+      .apm-slide-units .apm-card-sep { width:1px; height:36px; margin:0 5px; flex:none; }
+      .apm-hide-edit .attacks_list .attacks_row .edit_icon { display:none !important; }
+      .apm-plantab { display:block; flex:0 0 auto; max-width:120px; margin-left:3px; padding:0 10px; height:22px;
+        overflow:hidden; text-overflow:ellipsis; white-space:nowrap; box-sizing:border-box;
+        font:bold 11px/21px Verdana,sans-serif; color:#000 !important; text-decoration:none !important;
+        background:linear-gradient(#e9ce8d,#c4a96d); border:1px solid #302a1b; border-bottom:none;
+        border-radius:4px 4px 0 0; box-shadow:inset 0 1px 0 #f4e2a0, inset 1px 0 0 rgba(244,226,160,.6); }
+      .apm-plantab:hover { background:linear-gradient(#f4dc9f,#d3b878); }
+      .apm-plantab.active { background:linear-gradient(#f9eab8,#e9ce8d); }
+      .apm-plans .menu_inner { white-space:nowrap; }
+      .apm-plans .submenu_link { max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-nextbar { grid-column:1 / -1; grid-row:3; display:flex; align-items:center; flex-wrap:nowrap;
+        gap:6px 8px; margin:3px -8px -3px; padding:4px 8px; min-width:0; overflow:hidden; background:#f3deaa; color:#3b2a0f;
+        border-top:1px solid #c0a368; font:11px Verdana,sans-serif; }
+      /* The game's horizontal slider is hidden (it stays in the page so it can still be scrolled from code);
+         the unit table is dragged with the mouse instead. */
+      .attack_planner .scrollbar-native.horizontal.apm-hs { height:0 !important; min-height:0 !important;
+        overflow:hidden !important; border:0 !important; margin:0 !important; padding:0 !important;
+        opacity:0 !important; pointer-events:none !important; }
+      body.apm-dragging, body.apm-dragging * { cursor:grabbing !important; user-select:none !important; }
+      .apm-nextbar > * { flex:0 0 auto; }
+      .apm-nextbar > .apm-nextfill { flex:0 1 auto; min-width:90px; }
+      .apm-nextbar > .apm-nextinfo { order:9; flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-nextbar > .apm-nextgap { width:320px; flex:0 1 auto; min-width:0; }
+      .apm-nextbar.apm-float { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); z-index:100002;
+        grid-column:auto; grid-row:auto; max-width:92vw; margin:0; padding:6px 10px; border:2px solid #c0a368;
+        border-radius:4px; box-shadow:0 2px 8px rgba(0,0,0,.5); }
+      .apm-ov-anchor { display:flex; align-items:center; gap:4px; color:#3b2a0f; font:11px Verdana,sans-serif; }
+      .apm-times { margin:0 0 6px; }
+      .apm-time-row { display:flex; justify-content:space-between; gap:6px; font-weight:bold; }
+      .apm-time-label { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-fillbtn { flex:0 0 auto; }
+      .apm-fillbtn.apm-zoom { zoom:.75; }
+      .apm-time-row { align-items:center; }
+      .apm-toast { position:fixed; left:50%; bottom:76px; transform:translateX(-50%); z-index:100003;
+        max-width:80vw; padding:6px 12px; border-radius:4px; background:#2f6b2f; color:#fff;
+        font:12px/1.35 Verdana,sans-serif; box-shadow:0 2px 8px rgba(0,0,0,.5); }
+      .apm-toast.bad { background:#9a2222; }
+      .apm-time-leave { text-align:right; font-size:9px; opacity:.75; margin-bottom:2px; }
+      .apm-ov-code { display:block; width:100%; height:84px; box-sizing:border-box; resize:vertical;
+        font:11px/1.3 monospace; }
+      .apm-ov-hint { color:#f4e6bd; font:11px Verdana,sans-serif; }
+      .apm-sheet { display:grid; gap:8px; padding:8px; background:#d8b97a; width:max-content; }
+      .apm-card { box-sizing:border-box; width:188px; background:#f3deaa; border:1px solid #8a6a2c;
+        padding:0 6px 6px; font:11px Verdana,sans-serif; color:#3b2a0f; }
+      .apm-card-head { display:flex; justify-content:space-between; gap:6px; margin:0 -6px 6px;
+        padding:4px 6px; background:#e2c27d; font-weight:bold; }
+      .apm-card-head { align-items:center; }
+      .apm-card.needboost { border-left:5px solid #2a6fb5; padding-left:3px; }
+      .apm-needboost { width:max-content; margin:0 0 3px auto; padding:0 6px; border-radius:7px; background:#2a6fb5;
+        color:#fff; font:bold 9px/14px Verdana,sans-serif; letter-spacing:.2px; }
+      .apm-card-time.auto { color:#1f5fa5; }
+      .apm-boost-btn { flex:none; width:45px; height:45px; zoom:.44; cursor:pointer; opacity:.4;
+        box-sizing:border-box; border:3px solid transparent; border-radius:50%; }
+      .apm-boost-btn:hover { opacity:.8; }
+      .apm-boost-btn.on { opacity:1; border-color:#2f9a2f; }
+      .apm-card-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-card-name a.apm-town-link { color:inherit; text-decoration:none; cursor:pointer; }
+      .apm-card-name a.apm-town-link:hover { text-decoration:underline; }
+      .apm-card-time { white-space:nowrap; }
+      .apm-card-time.ok { color:#1f6b1f; }
+      .apm-card-time.late { color:#9a2222; }
+      .apm-grid { display:grid; grid-template-columns:repeat(4, 40px); gap:3px; }
+      .apm-card-sep { height:1px; background:#b8924a; margin:5px 0; }
+      .apm-fbox { position:absolute; left:4px; z-index:2; box-sizing:border-box; padding:3px; background:#f3deaa;
+        border:1px solid #8a6a2c; max-width:calc(100% - 8px); }
+      .apm-fbox .apm-fz { zoom:.85; }
+      .apm-fbox.added { border-color:#2f9a2f; }
+      .apm-fbox .apm-fgrp { display:flex; flex-wrap:wrap; gap:3px; }
+      .apm-fbox .apm-fsep { height:1px; background:#b8924a; margin:4px 0; }
+      .apm-u { position:relative; width:40px; height:40px; box-shadow:0 0 0 1px #5a4220; }
+      .apm-u.edited .apm-n { color:#ffd24d; }
+      .apm-u.over .apm-n { color:#ff8a65; }
+      .apm-u.over { box-shadow:0 0 0 1px #5a4220, 0 0 0 3px #d9730d; }
+      .apm-n { position:absolute; right:2px; bottom:1px; font:bold 12px Verdana,sans-serif; color:#fff;
+        pointer-events:none;
+        text-shadow:-1px -1px 0 #2a1c08, 1px -1px 0 #2a1c08, -1px 1px 0 #2a1c08, 1px 1px 0 #2a1c08; }
+    `;
+    const style = document.createElement('style');
+    style.id = 'apm-rm-style';
+    style.textContent = css;
+    document.head.appendChild(style);
+  }
+
+  function visibleUnitIds(root) {
+    return Array.from(root.querySelectorAll('.units_header td[data-unitid]'))
+      .filter(td => !td.classList.contains('hidden'))
+      .map(td => td.dataset.unitid);
+  }
+
+  // ---------- native-looking controls ----------
+  // These reuse the game's own markup (.textbox / .dropdown) so the game's CSS styles them.
+  // The behaviour is ours, so nothing depends on the game's component JavaScript.
+
+  function buildTextbox(value, placeholder, onInput, width) {
+    const el = document.createElement('div');
+    el.className = 'textbox';
+    el.style.width = width + 'px';
+    el.innerHTML =
+      '<div class="left"></div><div class="right"></div>' +
+      '<div class="middle"><div class="initial-message-box js-empty"></div>' +
+      '<input type="text" maxlength="10"></div>';
+    const input = el.querySelector('input');
+    const hint = el.querySelector('.initial-message-box');
+    hint.textContent = placeholder;
+    const sync = () => {
+      const empty = !input.value;
+      el.classList.toggle('initial-message', empty);
+      hint.style.display = empty ? '' : 'none';
+    };
+    input.value = value;
+    sync();
+    input.addEventListener('input', () => { sync(); onInput(input.value); });
+    hint.addEventListener('click', () => input.focus());
+    return el;
+  }
+
+  let openListEl = null;
+  function closeList() {
+    if (openListEl) { openListEl.remove(); openListEl = null; }
+  }
+
+  function openList(anchor, options, current, pick) {
+    closeList();
+    const list = document.createElement('div');
+    list.className = 'apm-rm-list';
+    options.forEach(o => {
+      const item = document.createElement('div');
+      item.textContent = o.name;
+      if (o.value === current) item.className = 'sel';
+      item.addEventListener('click', ev => { ev.stopPropagation(); pick(o.value); closeList(); });
+      list.appendChild(item);
+    });
+    document.body.appendChild(list);
+    const r = anchor.getBoundingClientRect();
+    list.style.minWidth = r.width + 'px';
+    list.style.left = r.left + 'px';
+    const h = list.offsetHeight;
+    // The panel is at the bottom of the window, so open upwards when there is room.
+    list.style.top = (r.top - h >= 0 ? r.top - h : r.bottom) + 'px';
+    openListEl = list;
+    setTimeout(() => document.addEventListener('click', closeList, { once: true }), 0);
+  }
+
+  function buildDropdown(options, getValue, onChange, width) {
+    const el = document.createElement('div');
+    el.className = 'dropdown default';
+    el.style.width = width + 'px';
+    el.innerHTML =
+      '<div class="border-left"></div><div class="border-right"></div>' +
+      '<div class="caption"></div><div class="arrow"></div>';
+    const caption = el.querySelector('.caption');
+    const sync = () => {
+      const o = options.find(x => x.value === getValue()) || options[0];
+      setText(caption, o.name);
+    };
+    el.addEventListener('click', ev => {
+      ev.stopPropagation();
+      openList(el, options, getValue(), v => { onChange(v); sync(); });
+    });
+    sync();
+    return el;
+  }
+
+  /** Forgets every tick, remembered city and "fill next" progress. The visible rows are read again by run(). */
+  function resetAll() {
+    sirenSend.clear();
+    checked.clear();
+    cache.clear();
+    doneIds.clear();
+    skipIds.clear();
+    lastFilledId = null;
+    pending = null;
+    removeFilledBox();
+    hideNextBar();
+  }
+
+  /** A "Refresh" button in the planner's top bar: forget everything, empty the search box, read the list again. */
+  function ensureRefreshButton(root) {
+    const bar = root.querySelector('.bar_top');
+    if (!bar || bar.querySelector('.apm-refresh')) return;
+    if (getComputedStyle(bar).position === 'static') bar.style.position = 'relative';
+    const btn = buildButton('Refresh', async () => {
+      resetAll();
+      await clearSearch(findPlanner());
+      run();
+      toast('Ticks cleared and the list read again.', true, 2500);
+    }, 66);
+    btn.classList.add('apm-refresh');
+    btn.title = 'Forget all ticks and remembered cities, and read the list again (use after switching city group)';
+    btn.style.cssText = 'position:absolute;right:86px;top:18px;z-index:5';
+    bar.appendChild(btn);
+    fitButton(btn);
+  }
+
+  // ---------- window height ----------
+  // Make the game window taller by the height of our panel, so the planner keeps its full size and the game's
+  // add command button is not pushed out of view. Every box from the panel's host up to the dialog gets the
+  // extra height. What does not fit on screen is still taken from the planner, as before.
+  const WINDOW_TRIM = 130;   // px of the panel's height still taken from the planner; lower = taller window
+  let grownEls = [];
+  function shrinkWindow() {
+    for (const el of grownEls) {
+      if (el.style.height === el.dataset.apmSet) el.style.height = el.dataset.apmOrig;   // leave a height the game has since changed
+      delete el.dataset.apmSet; delete el.dataset.apmOrig; delete el.dataset.apmAdd;
+    }
+    grownEls = [];
+  }
+
+  function fitWindow() {
+    const panel = Array.from(document.querySelectorAll('.apm-rm-panel')).find(p => p.getClientRects().length);
+    const host = panel && panel.parentElement;
+    const dlg = host && host.closest('.ui-dialog');
+    if (!dlg) { shrinkWindow(); return; }   // planner closed, hidden or minimised
+    const root = host.querySelector(':scope > .attack_planner');
+    const reserved = root && Number(root.dataset.apmH);
+    if (!reserved) return;
+    const wanted = Math.max(0, reserved - WINDOW_TRIM);
+    if (grownEls.length && !grownEls.includes(dlg)) shrinkWindow();
+
+    const chain = [];
+    for (let el = host; el; el = el.parentElement) { chain.push(el); if (el === dlg) break; }
+    const ours = el => el.dataset.apmSet !== undefined && el.style.height === el.dataset.apmSet;
+    const room = window.innerHeight - (dlg.offsetHeight - (ours(dlg) ? Number(dlg.dataset.apmAdd) : 0));
+    const add = Math.max(0, Math.min(wanted, Math.floor(room)));
+
+    // Measure everything first: changing an outer box also changes the boxes that are sized relative to it.
+    const todo = chain.filter(el => !(ours(el) && Number(el.dataset.apmAdd) === add)).map(el => ({
+      el,
+      base: parseFloat(getComputedStyle(el).height) - (ours(el) ? Number(el.dataset.apmAdd) : 0),
+      orig: ours(el) ? el.dataset.apmOrig : el.style.height
+    }));
+    for (const t of todo) {
+      if (!(t.base > 0)) continue;
+      t.el.style.height = (t.base + add) + 'px';
+      t.el.dataset.apmSet = t.el.style.height;
+      t.el.dataset.apmOrig = t.orig;
+      t.el.dataset.apmAdd = String(add);
+      if (!grownEls.includes(t.el)) grownEls.push(t.el);
+    }
+
+    // A window low on the screen moves up, so the taller bottom stays visible.
+    const r = dlg.getBoundingClientRect();
+    const over = Math.min(r.bottom - window.innerHeight, r.top);
+    if (todo.length && over > 0) dlg.style.top = (parseFloat(getComputedStyle(dlg).top) - over) + 'px';
+  }
+
+  function ensurePanel(root) {
+    // The panel lives next to the planner (not inside it), as a row along the bottom of the window.
+    const host = root.parentElement;
+    let panel = host.querySelector(':scope > .apm-rm-panel');
+    if (!panel) {
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      panel = document.createElement('div');
+      panel.className = 'apm-rm-panel';
+
+      const modeDd = buildDropdown(
+        [{ value: 'max', name: 'Max travel time' }, { value: 'arrive', name: 'Arrive by' }],
+        () => state.mode, v => { state.mode = v; save(); run(); }, 120);
+      const timeBox = buildTextbox(state.time, 'HH:MM:SS',
+        v => { state.time = v; save(); run(); }, 80);
+      const routeDd = buildDropdown(
+        [{ value: 'auto', name: 'Auto' }, { value: 'sea', name: 'Sea' }, { value: 'land', name: 'Land' }],
+        () => state.route, v => { state.route = v; save(); run(); }, 70);
+
+      const typeDd = buildDropdown(
+        [{ value: 'attack', name: 'Attack' }, { value: 'support', name: 'Support' }],
+        () => state.type, v => { state.type = v; save(); applyTypeToOpenForm(); }, 78);
+      typeDd.title = 'Command type that Fill and Fill next select in the planner';
+
+      const chipsEl = document.createElement('div');
+      chipsEl.className = 'apm-rm-chips';
+      chipsEl.addEventListener('click', ev => {
+        const chip = ev.target.closest('.apm-rm-chip');
+        if (!chip) return;
+        const id = chip.dataset.u;
+        state.excluded = state.excluded.includes(id)
+          ? state.excluded.filter(x => x !== id)
+          : state.excluded.concat(id);
+        save(); run();
+      });
+      const statusEl = document.createElement('div');
+      statusEl.className = 'apm-rm-status';
+
+      const checkBtn = buildButton('Check fits', checkFits, 84);
+      checkBtn.classList.add('apm-rm-fits');
+      const clearBtn = buildButton('Clear', () => { resetAll(); run(); }, 56);
+      const exportBtn = buildButton('Show cards (0)', showCards, 104);
+      exportBtn.classList.add('apm-rm-export');
+
+      // Left: settings on top, buttons below. Right: the unit icons flow along the top line and wrap
+      // onto the line beside the buttons; the result text trails the last icon.
+      const controls = document.createElement('div');
+      controls.className = 'apm-rm-controls';
+      controls.append(modeDd, timeBox, routeDd, typeDd);
+      const actions = document.createElement('div');
+      actions.className = 'apm-rm-actions';
+      // One small button for the alert sound: its list holds the sounds and the volumes (the current ones
+      // are ticked). Choosing one plays it once, which also satisfies the browser's autoplay rule.
+      const SOUND_NAMES = [['off', 'Sound off'], ['sound1', 'Sound 1'], ['sound2', 'Sound 2'], ['sound3', 'Sound 3']];
+      const VOLUMES = [5, 10, 20, 30, 40, 50, 70, 100];
+      state.volume = VOLUMES.reduce((best, v) => (Math.abs(v - state.volume) < Math.abs(best - state.volume) ? v : best), VOLUMES[0]);
+      applySound();
+      const soundBtn = buildButton('\u266A', () => {
+        const tick = on => (on ? '\u2713 ' : '\u2003 ');
+        openList(soundBtn,
+          SOUND_NAMES.map(([v, n]) => ({ value: 's:' + v, name: tick(state.sound === v) + n }))
+            .concat(VOLUMES.map(v => ({ value: 'v:' + v, name: tick(state.volume === v) + 'Volume ' + v + '%' }))),
+          null, pick => {
+            if (pick.startsWith('s:')) state.sound = pick.slice(2); else state.volume = Number(pick.slice(2));
+            save();
+            audioUnlocked = true;
+            applySound();
+            playAlert();
+            soundBtn.title = soundTitle();
+          });
+      }, 28);
+      const soundTitle = () => 'Alert sound for planned attacks: ' + (SOUNDS[state.sound] ? state.sound.replace('sound', 'Sound ') + ', volume ' + state.volume + '%' : 'off') + ' (click to change)';
+      soundBtn.title = soundTitle();
+      actions.append(checkBtn, clearBtn, exportBtn, soundBtn);
+      const verEl = document.createElement('div');
+      verEl.className = 'apm-rm-ver';
+      verEl.textContent = 'v' + VERSION;
+      verEl.title = 'Click to copy a diagnostic report';
+      verEl.style.cursor = 'pointer';
+      verEl.addEventListener('click', ev => { ev.stopPropagation(); copyDiagReport(); });
+      const right = document.createElement('div');
+      right.className = 'apm-rm-right';
+      const clockEl = document.createElement('div');
+      clockEl.className = 'apm-rm-clock';
+      const boostEl = document.createElement('div');
+      boostEl.className = 'apm-rm-boost power_icon45x45 unit_movement_boost' + (state.boostAvail ? ' on' : '');
+      boostEl.title = 'Movement accelerator available: cities that only make the time with +' + BOOST_PCT +
+        '% speed are counted too, and marked in the cards (click to switch on or off)';
+      boostEl.addEventListener('click', ev => {
+        ev.stopPropagation();
+        state.boostAvail = !state.boostAvail;
+        boostEl.classList.toggle('on', state.boostAvail);
+        save(); run();
+        if (cardsRerender) cardsRerender();
+      });
+      controls.append(boostEl);   // right behind the Attack/Support dropdown
+      right.append(chipsEl, statusEl, clockEl, verEl);
+      panel.append(controls, actions, right);
+      host.appendChild(panel);
+      // Filling the form focuses its inputs, which can scroll this (overflow hidden) window sideways and
+      // push the panel out of view. Nothing here should ever scroll, so snap it back.
+      host.addEventListener('scroll', () => {
+        if (host.scrollLeft) host.scrollLeft = 0;
+        if (host.scrollTop) host.scrollTop = 0;
+      });
+      // Window resizes change how the icons wrap, so keep the reserved height in step.
+      if (typeof ResizeObserver === 'function') new ResizeObserver(schedule).observe(panel);
+      panel.querySelectorAll('.button_new').forEach(fitButton);
+    }
+
+    // (Re)build unit chips when the set of visible unit columns changes.
+    const ids = visibleUnitIds(root);
+    const sig = ids.join(',');
+    const chips = panel.querySelector('.apm-rm-chips');
+    if (chips.dataset.sig !== sig) {
+      chips.dataset.sig = sig;
+      chips.textContent = '';
+      ids.forEach(id => {
+        const chip = document.createElement('div');
+        chip.className = 'apm-rm-chip';
+        chip.dataset.u = id;
+        chip.title = id;
+        const icon = document.createElement('div');
+        icon.className = 'unit_icon40x40 ' + id;
+        chip.appendChild(icon);
+        chips.appendChild(chip);
+      });
+    }
+    chips.querySelectorAll('.apm-rm-chip').forEach(chip => {
+      chip.classList.toggle('off', state.excluded.includes(chip.dataset.u));
+    });
+
+    // Reserve the panel's height so it sits under the planner instead of covering it.
+    // The planner's inner parts (table area, horizontal slider) are likely absolutely positioned,
+    // so the planner itself must be their reference box for the shorter height to reach them.
+    // Measured to the pixel above (a rounded-down height could leave the planner's bottom row partly under the panel).
+    const need = Math.ceil(panel.getBoundingClientRect().height) + 2;
+    if (need > 2) {
+      if (getComputedStyle(root).position === 'static') root.style.position = 'relative';
+      // The planner turned out to be taller than the height set on it (its own padding or border is added on top:
+      // 17px in one measurement), so its bottom row ended up under the panel. Compare the height it really has
+      // with the height it should have and reserve the difference as well. Capped, so it can never run away.
+      let h = need;
+      const applied = Number(root.dataset.apmH) || 0;
+      const hostH = root.parentElement ? root.parentElement.clientHeight : 0;
+      if (applied && hostH) {
+        const extra = Math.round(root.getBoundingClientRect().height - (hostH - applied));
+        if (extra > 0) h = need + Math.min(extra, 40);
+      }
+      // Check the style itself, not only the remembered number: the game sets its own height on this element when
+      // it redraws, which would otherwise leave the planner at full height under the panel.
+      const cur = root.style.getPropertyValue('height');
+      if (root.dataset.apmH !== String(h) || !cur.includes(h + 'px') || root.style.getPropertyPriority('height') !== 'important') {
+        root.dataset.apmH = String(h);
+        root.style.setProperty('height', 'calc(100% - ' + h + 'px)', 'important');
+        root.style.setProperty('min-height', '0', 'important');
+      }
+    }
+    fitWindow();
+    return panel;
+  }
+
+  // ---------- image export ----------
+  // Shows the ticked cities as unit-strength cards (unit icon with the amount in its corner, like the
+  // game's own unit overview). Built from the page's own CSS, so this script makes no network requests.
+
+  function buildButton(label, onClick, width) {
+    const el = document.createElement('div');
+    el.className = 'button_new';
+    el.style.width = width + 'px';
+    el.style.cursor = 'pointer';
+    el.innerHTML =
+      '<div class="left"></div><div class="right"></div>' +
+      '<div class="caption js-caption"><span class="apm-btn-label"></span><div class="effect js-effect"></div></div>';
+    el.querySelector('.apm-btn-label').textContent = label;
+    el.addEventListener('click', ev => { ev.stopPropagation(); onClick(); });
+    return el;
+  }
+
+  /** Size a button to its label (the game's button style clips long text with "..."). */
+  function fitButton(el) {
+    const label = el.querySelector('.apm-btn-label');
+    const caption = el.querySelector('.caption');
+    if (!label || !caption || !el.isConnected) return;
+    if (el.dataset.fit === label.textContent) return;
+    el.style.width = '800px';
+    const natural = Math.ceil(label.getBoundingClientRect().width);
+    if (!natural) return; // not visible yet (window hidden); try again on the next update
+    // Space the button needs around the text: whatever the caption does not get, plus its padding.
+    const cs = getComputedStyle(caption);
+    let extra = (800 - caption.getBoundingClientRect().width) +
+      (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    if (!(extra >= 0 && extra <= 200)) extra = 48;
+    let w = Math.ceil(natural + extra + 6);
+    el.style.width = w + 'px';
+    const clipped = () => [el, caption, label].some(n => n.scrollWidth > n.clientWidth + 1) ||
+      label.getBoundingClientRect().right > caption.getBoundingClientRect().right + 1;
+    while (clipped() && w < natural + extra + 120) {
+      w += 4;
+      el.style.width = w + 'px';
+    }
+    el.dataset.fit = label.textContent;
+  }
+
+  function ensureCheckbox(townBox) {
+    let cb = townBox.querySelector('.apm-cb');
+    if (!cb) {
+      cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'apm-cb';
+      cb.title = 'Include in image export';
+      cb.addEventListener('click', ev => ev.stopPropagation());
+      cb.addEventListener('change', () => {
+        // Look the id up now: the game may reuse this row for another city after scrolling.
+        const holder = townBox.closest('.helper_row');
+        const id = holder && holder.dataset.town_id;
+        if (!id) return;
+        if (cb.checked) checked.add(id); else checked.delete(id);
+        run();
+      });
+      townBox.appendChild(cb);
+    }
+    const holder = townBox.closest('.helper_row');
+    const want = !!(holder && checked.has(holder.dataset.town_id));
+    if (cb.checked !== want) cb.checked = want;
+  }
+
+  /** The planner only renders the rows on screen, so walk its list from top to bottom once to let every
+   *  city be read into the cache, then put the scroll position back. */
+  let scanning = false;
+  async function scanAll(onProgress) {
+    const root = findPlanner();
+    const scanT0 = Date.now();
+    dlog('scan.start', { cache: cache.size });
+    await clearSearch(root);   // a leftover name would leave only that city to read
+    const sc = listScroller(root);
+    if (!sc) { dlog('scan.noScroller'); return; }
+    const keep = sc.scrollTop;
+    // Which cities are drawn right now; used to wait until the game has redrawn after each scroll.
+    const sig = () => Array.from(root.querySelectorAll('.units_info .helper_row[data-town_id]'))
+      .map(r => r.dataset.town_id).join(',');
+    const settle = async (before, maxMs) => {
+      const end = Date.now() + maxMs;
+      await sleep(80);
+      while (Date.now() < end && sig() === before) await sleep(60);
+      await sleep(120);   // let the rows fill in
+    };
+    const step = Math.max(40, Math.floor(sc.clientHeight * 0.7));
+    // The list jumping up and down is the unsmooth part: keep it out of sight while it is read, and
+    // show progress on the button instead.
+    try {
+    sc.style.visibility = 'hidden';   // layout and scrolling still work, the list just is not drawn
+    sc.scrollTop = 0;
+    await settle('', 500);
+    run();
+    // The planner lists cities nearest first, so travel times only grow further down. Once whole screens
+    // of cities all miss the limit even with their fastest option (anchors do not count against a city:
+    // its main force alone may make it), the rest cannot fit and the scan stops there.
+    const pageLate = () => {
+      const ids = sig().split(',').filter(Boolean);
+      const seen = ids.map(id => cache.get(id)).filter(e => e && e.seconds != null);
+      return seen.length > 0 && seen.every(e => e.status === 'late');
+    };
+    let latePages = pageLate() ? 1 : 0;
+    for (let top = step; top <= sc.scrollHeight && latePages < 2; top += step) {
+      const before = sig();
+      sc.scrollTop = top;
+      await settle(before, 600);
+      run();
+      latePages = pageLate() ? latePages + 1 : 0;
+      if (onProgress) onProgress(Math.min(99, Math.round(top / Math.max(1, sc.scrollHeight) * 100)));
+    }
+    dlog('scan.loopEnd', { latePages, top: Math.round(sc.scrollTop), height: sc.scrollHeight, cache: cache.size });
+    // Go back to where the list was, and make sure the game really redraws the rows there.
+    sc.scrollTop = 0;
+    await sleep(150);
+    sc.scrollTop = keep;
+    sc.dispatchEvent(new Event('scroll'));
+    for (let i = 0; i < 20 && !sig(); i++) await sleep(60);
+    await sleep(250);
+    run();
+    } finally {
+      sc.style.removeProperty('visibility');
+      dlog('scan.end', { ms: Date.now() - scanT0, cache: cache.size });
+      recoverList();
+    }
+  }
+
+  /** True when no city row is actually on screen: a leftover search, a scroll position past the end, or only the
+   *  lower part of a form (Held / Spell / Strategy) left over after an add. */
+  function listLooksBlank(root) {
+    const sc = listScroller(root);
+    const b = (sc || root).getBoundingClientRect();
+    for (const el of root.querySelectorAll('.units_info .helper_row .units_box, .town_info .helper_row .town_box')) {
+      const r = el.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > b.top + 2 && r.top < b.bottom - 2) return false;
+    }
+    return true;
+  }
+
+  /** Safety net after anything that hides the list: a moment later (when nothing else is running) make sure
+   *  nothing is left hidden, and that the list is not blank because of a leftover search or scroll position. */
+  function recoverList() {
+    setTimeout(async () => {
+      if (scanning || filling) return;
+      const root = findPlanner();
+      if (!root) return;
+      const sc = listScroller(root);
+      [sc, root.querySelector('.units_info'), root.querySelector('.town_info')]
+        .forEach(el => { if (el) el.style.removeProperty('visibility'); });
+      if (!listLooksBlank(root)) return;
+      diag.blanks++;
+      dlog('recover.blank');
+      snap('recover.blank');
+      try {
+        for (let i = 0; i < 2 && listLooksBlank(root); i++) {
+          if (scanning || filling) return;
+          await clearSearch(root);
+          if (scanning || filling) return;
+          const sc2 = listScroller(root);
+          if (sc2) resetScroll(sc2);
+          await sleep(350);
+        }
+      } catch (e) { dlog('recover.error', { e: String(e) }); }
+      dlog('recover.done', { blankNow: listLooksBlank(root) });
+      schedule();
+    }, 900);
+  }
+
+  async function checkFits() {
+    if (scanning || filling) return;
+    scanning = true;
+    const label = document.querySelector('.apm-rm-panel .apm-rm-fits .apm-btn-label');
+    if (label) label.textContent = 'Scanning...';
+    try { await scanAll(p => { if (label) label.textContent = 'Scanning ' + p + '%'; }); } catch (e) { console.debug('[planner script] scan failed', e); }
+    scanning = false;
+    if (label) label.textContent = 'Check fits';
+    cache.forEach((c, id) => { if (c.status === 'ok') checked.add(id); });
+    run();
+    setTimeout(schedule, 500);   // the game may still be filling in rows
+  }
+
+  /** By sea with no boat that can carry anything: the land troops cannot go, so they are left out. */
+  function noTransport(c) {
+    return c.route === 'sea' &&
+      !c.units.some(u => NAVAL.includes(u.id) && u.amount > 0 && (unitStat(u.id, 'capacity') || 0) > 0);
+  }
+
+  function splitUnits(c) {
+    const stay = noTransport(c);
+    return {
+      land: c.units.filter(u => !NAVAL.includes(u.id) && !(stay && !FLYING.includes(u.id))),
+      naval: c.units.filter(u => NAVAL.includes(u.id)),
+    };
+  }
+
+  // ---------- anchors ----------
+  // An "anchor" is a small stack (anchorMax units or fewer, e.g. 1 fire ship or 1 transport boat) that
+  // is sent along only to slow a group down. A city therefore has several possible travel times: the
+  // main force on its own, and the time with each slower anchor added.
+
+  function unitName(id) {
+    try {
+      const u = pageWin.GameData && pageWin.GameData.units && pageWin.GameData.units[id];
+      if (u && u.name) return u.name;
+    } catch (e) { /* fall through to the plain id */ }
+    return id.replace(/_/g, ' ');
+  }
+
+  /** Travel-time options for one remembered city: [{ label, seconds, anchor, time, status, leave }]. */
+  function cityOptions(c, anchorMax, limit) {
+    const manual = isBoosted(c.id);
+    const plain = buildOptions(c, anchorMax, limit, manual);
+    // With the accelerator available, a city that misses the limit at normal speed but makes it with +30%
+    // still counts. Its options are then flagged `auto` so the cards can show that the accelerator is needed.
+    if (!manual && state.boostAvail && limit && plain.length && !plain.some(o => o.status === 'ok')) {
+      const fast = buildOptions(c, anchorMax, limit, true);
+      if (fast.some(o => o.status === 'ok')) { fast.forEach(o => { o.auto = true; }); return fast; }
+    }
+    return plain;
+  }
+
+  function buildOptions(c, anchorMax, limit, on) {
+    // The unit icons in the strip (excluded units) only shape the main force. Small stacks are always
+    // offered as anchors, so an excluded big transporter still shows up as an anchor option.
+    const here = c.units.filter(u => counts(u.id, c.route));
+    const sirens = sirenCount(here);
+    const units = here.map(u => Object.assign({}, u, { seconds: travelSeconds(u, on, sirens) }));
+    const main = units.filter(u => u.amount > anchorMax && !state.excluded.includes(u.id));
+    const anchors = units.filter(u => u.amount <= anchorMax);
+    const base = main.reduce((m, u) => Math.max(m, u.seconds), 0);
+
+    const found = [];
+    if (main.length) found.push({ label: 'Main force', seconds: base, anchor: false, ids: [] });
+    anchors.forEach(a => {
+      if (main.length && a.seconds <= base) return;  // not slower than the main force: changes nothing
+      const name = unitName(a.id);
+      const same = found.find(o => o.anchor && o.seconds === a.seconds);
+      if (same) { same.label += ' / ' + name; same.ids.push(a.id); }
+      else found.push({ label: name, seconds: a.seconds, anchor: true, ids: [a.id] });
+    });
+    found.sort((x, y) => x.seconds - y.seconds);
+
+    return found.map(o => {
+      const status = !limit ? 'none' : o.seconds <= limit.remaining ? 'ok' : 'late';
+      const leave = status === 'ok' && limit.arrive
+        ? fmtClock(new Date(limit.arrive.getTime() - o.seconds * 1000)) : '';
+      return Object.assign(o, { time: fmtDuration(o.seconds), status, leave, boost: on, sirens, carry: carryCheck(c, o) });
+    });
+  }
+
+  // ---------- fill planner ----------
+  // Puts one city's amounts (and the arrival time) into the planner's own form. It only types into the
+  // fields; adding the command stays a click on the game's own "add" button, so one click = one command.
+
+  /** By sea, send only as many transport boats as the land troops need (biggest boats first), not every boat
+   *  in the city. Warships and flying units are untouched. The travel time stays what the card shows: when
+   *  the slowest boat decides it, at least one boat of that kind stays. Returns the new list. */
+  function trimBoats(c, opt, send) {
+    const secondsOf = id => { const u = c.units.find(x => x.id === id); return u ? travelSeconds({ id, seconds: u.seconds || 0 }, opt.boost, sirenCount(c.units.filter(x => counts(x.id, c.route)))) : 0; };
+    const berth = hasBerth(c.id);
+    const capOf = id => { const cap = unitStat(id, 'capacity') || 0; return cap + (cap && berth ? BERTH_BONUS : 0); };
+    let need = 0;
+    for (const u of send) {
+      if (NAVAL.includes(u.id) || FLYING.includes(u.id)) continue;
+      const size = unitStat(u.id, 'population');
+      if (size == null) return send;           // unknown unit size: do not guess, send everything
+      need += size * u.amount;
+    }
+    const boats = send.filter(u => NAVAL.includes(u.id) && capOf(u.id) > 0);
+    if (!need || !boats.length) return send;
+    if (boats.reduce((t, u) => t + capOf(u.id) * u.amount, 0) <= need) return send;   // all boats needed (or short)
+
+    const keep = new Map();
+    let have = 0;
+    const take = (u, n) => { if (n > 0) { keep.set(u.id, (keep.get(u.id) || 0) + n); have += n * capOf(u.id); } };
+    // The time must not change: if no warship or flying unit sets it, one boat of the deciding kind stays.
+    const others = send.filter(u => (NAVAL.includes(u.id) && capOf(u.id) === 0) || FLYING.includes(u.id));
+    if (!opt.anchor && Math.max(0, ...others.map(u => secondsOf(u.id))) < opt.seconds) {
+      const slow = boats.find(u => secondsOf(u.id) === opt.seconds);
+      if (slow) take(slow, 1);
+    }
+    for (const u of boats.slice().sort((a, b) => capOf(b.id) - capOf(a.id))) {
+      const left = need - have;
+      if (left <= 0) break;
+      take(u, Math.min(u.amount - (keep.get(u.id) || 0), Math.ceil(left / capOf(u.id))));
+    }
+    return send
+      .map(u => (boats.includes(u) ? { id: u.id, amount: keep.get(u.id) || 0 } : u))
+      .filter(u => u.amount > 0);
+  }
+
+  /** What a city sends for one option: every stack above the anchor size (boats and troops by sea,
+   *  land units only over land) plus the chosen anchor. Units unticked in the strip stay home. */
+  function unitsToSend(c, opt) {
+    const anchorLike = u => counts(u.id, c.route) && u.amount <= state.anchorMax;
+    const stay = noTransport(c);
+    const send = c.units
+      .filter(u => (c.route === 'sea' || !NAVAL.includes(u.id)) && !state.excluded.includes(u.id) && !anchorLike(u))
+      .filter(u => !(stay && !NAVAL.includes(u.id) && !FLYING.includes(u.id)))
+      .map(u => ({ id: u.id, amount: u.amount }));
+    const sent = c.route === 'sea' ? trimBoats(c, opt, send) : send;
+    if (sent !== send) { send.length = 0; send.push(...sent); }
+    if (opt.anchor && opt.ids.length) {
+      // Anchors that share one travel time are interchangeable; the first listed one is sent.
+      const a = c.units.find(u => u.id === opt.ids[0]);
+      if (a) send.push({ id: a.id, amount: a.amount });
+    }
+    return send;
+  }
+
+  // ---------- boat capacity ----------
+  // By sea, land units ride in transport boats. Capacity and unit sizes come from the game's own data
+  // (GameData.units); a few base values are used when that is not there. Research bonuses count only if the
+  // game reports them in that data.
+  const CAPACITY_FALLBACK = { small_transporter: 10, big_transporter: 26 };
+  const SIZE_FALLBACK = { sword: 1, slinger: 1, archer: 1, hoplite: 1, rider: 3, chariot: 4, catapult: 15 };
+
+  function unitStat(id, key) {
+    try {
+      const u = pageWin.GameData && pageWin.GameData.units && pageWin.GameData.units[id];
+      const v = u && u[key] != null ? Number(u[key]) : NaN;
+      if (Number.isFinite(v)) return v;
+    } catch (e) { /* use the fallback */ }
+    const fb = key === 'capacity' ? CAPACITY_FALLBACK : SIZE_FALLBACK;
+    return fb[id] == null ? null : fb[id];
+  }
+
+  // The Berth research ("cages") adds capacity to every transport boat; the game's unit data only holds the
+  // base value. true / false when the game says, null when it can't be read.
+  const BERTH_BONUS = 6;
+  function hasBerth(townId) {
+    try {
+      const town = pageWin.ITowns.getTown(Number(townId));
+      const r = town.researches();
+      if (typeof r.hasBerth === 'function') return !!r.hasBerth();
+      if (typeof r.get === 'function') return !!r.get('berth');
+      if (typeof r.hasResearch === 'function') return !!r.hasResearch('berth');
+    } catch (e) { /* not readable */ }
+    return null;
+  }
+
+  /** { need, have, short, maybe, unknown[] } for what one option sends by sea, or null over land. */
+  function carryCheck(c, opt) {
+    if (c.route !== 'sea') return null;
+    let need = 0, have = 0, boats = 0;
+    const unknown = [];
+    const berth = hasBerth(c.id);
+    for (const u of unitsToSend(c, opt)) {
+      if (NAVAL.includes(u.id)) {
+        const cap = unitStat(u.id, 'capacity') || 0;
+        have += (cap + (cap && berth ? BERTH_BONUS : 0)) * u.amount;
+        if (cap) boats += u.amount;
+      } else if (!FLYING.includes(u.id)) {   // flying units fly by themselves
+        const size = unitStat(u.id, 'population');
+        if (size == null) unknown.push(u.id); else need += size * u.amount;
+      }
+    }
+    const short = Math.max(0, need - have);
+    // Berth unknown and the boats would carry everything with it: say so softly instead of warning.
+    const maybe = berth === null && short > 0 && short <= boats * BERTH_BONUS;
+    return { need, have, short: maybe ? 0 : short, maybe, berthShort: short, unknown };
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // A full mouse sequence, as a real click sends it (some game handlers listen for mousedown / mouseup).
+  const fullClick = el => ['mousedown', 'mouseup', 'click'].forEach(type =>
+    el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: pageWin, button: 0 })));
+
+  // ---------- typing into the game's fields ----------
+  // The game's inputs are components that keep their own state and only pick up real typing. A value
+  // dropped straight into the box shows on screen but is not registered (the game then says that no
+  // units are selected). So type like a person would: focus, key events with key codes, an input event,
+  // change, blur.
+
+  function keyInit(ch) {
+    const named = { Backspace: 8 };
+    if (named[ch]) return { key: ch, code: ch, keyCode: named[ch], which: named[ch] };
+    if (/^\d$/.test(ch)) return { key: ch, code: 'Digit' + ch, keyCode: 48 + +ch, which: 48 + +ch };
+    if (ch === ':') return { key: ':', code: 'Semicolon', keyCode: 186, which: 186, shiftKey: true };
+    const k = ch.toUpperCase().charCodeAt(0);
+    return { key: ch, keyCode: k, which: k };
+  }
+
+  function fireKey(input, type, ch) {
+    const init = Object.assign({ bubbles: true, cancelable: true, view: pageWin }, keyInit(ch));
+    if (type === 'keypress') init.charCode = ch.charCodeAt(0);
+    input.dispatchEvent(new KeyboardEvent(type, init));
+  }
+
+  const nativeValue = (input, v) => Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, v);
+
+  /** Replace what is in the field with `value`. Per-character typing for plain boxes; for spinners
+   *  (which check every keystroke against a range) the whole value goes in at once, like pasting. */
+  async function typeInto(input, value, asPaste, keepOld) {
+    if (!input) return false;
+    try { input.focus({ preventScroll: true }); } catch (e) { /* not focusable right now */ }
+
+    // keepOld: replace the text in one step, so a filtered list never passes through the empty (unfiltered) state
+    if (input.value && !(keepOld && value && asPaste)) {                       // select all + delete
+      fireKey(input, 'keydown', 'Backspace');
+      nativeValue(input, '');
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      fireKey(input, 'keyup', 'Backspace');
+    }
+    if (value && asPaste) {
+      nativeValue(input, value);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: value }));
+      fireKey(input, 'keyup', value.slice(-1));
+    } else {
+      let typed = '';
+      for (const ch of value) {
+        fireKey(input, 'keydown', ch);
+        fireKey(input, 'keypress', ch);
+        typed += ch;
+        nativeValue(input, typed);
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+        fireKey(input, 'keyup', ch);
+      }
+    }
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    try { input.blur(); } catch (e) { /* ignore */ }
+    await sleep(25);                         // let handlers that wait a tick finish
+    return input.value === value;
+  }
+
+  /** The city's row if it is the selected one with its form open, else null. */
+  function openRow(id) {
+    const root = findPlanner();
+    const rows = root ? Array.from(root.querySelectorAll('.helper_row.selected[data-town_id="' + id + '"]')) : [];
+    return rows.find(r => r.querySelector('.plan_specification .time, .plan_specification .js-spinner-time')) || null;
+  }
+
+  /** Resolves once the planner's list has stopped changing for `quiet` ms (or after `max` ms). The game redraws
+   *  the list a moment after the search text changes; a row that is clicked before that is thrown away with
+   *  the old list, which looks like "row found, not selected". */
+  function settled(quiet = 220, max = 2500) {
+    return new Promise(resolve => {
+      const root = findPlanner();
+      if (!root) { setTimeout(resolve, quiet); return; }
+      let quietTimer, finished = false;
+      const finish = () => { if (finished) return; finished = true; mo.disconnect(); clearTimeout(quietTimer); clearTimeout(capTimer); resolve(); };
+      const arm = () => { clearTimeout(quietTimer); quietTimer = setTimeout(finish, quiet); };
+      const mo = new MutationObserver(arm);
+      mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-town_id'] });
+      const capTimer = setTimeout(finish, max);
+      arm();
+    });
+  }
+
+  /** Types the city's name into the planner's own "search in towns" box, which brings its row up. */
+  async function searchRow(root, c, find, slow = 1) {
+    const input = root && root.querySelector('.txt_search_in_towns input');
+    if (!input) return false;
+    const waitFor = async ms => {
+      for (const end = Date.now() + ms; Date.now() < end;) {
+        await sleep(80);
+        if (find()) { await settled(); return !!find(); }
+      }
+      return false;
+    };
+    // First swap the name in one step (no flash of the full list); if the list does not react, type it key by key.
+    if (await typeInto(input, c.name, true, true) && await waitFor(1500 * slow)) return true;
+    if (!(await typeInto(input, c.name, false))) return false;
+    return waitFor(2500 * slow);
+  }
+
+  /** Empties the planner's "search in towns" box so the full list is back (a name left in it hides every
+   *  other city). Returns true when a filter was removed. */
+  async function clearSearch(root) {
+    const input = root && root.querySelector('.txt_search_in_towns input');
+    if (!input || !input.value) return false;
+    await typeInto(input, '', false);
+    if (input.value) { nativeValue(input, ''); input.dispatchEvent(new Event('change', { bubbles: true })); }
+    await sleep(450);   // the list re-renders
+    return true;
+  }
+
+  /** The vertically scrollable element that holds the planner's rows, or null. */
+  function listScroller(root) {
+    const row = root && root.querySelector('.units_info .helper_row, .town_info .helper_row');
+    // With no rows drawn (a blank list) start from the list container itself.
+    const start = row ? row.parentElement : root && (root.querySelector('.units_info') || root.querySelector('.town_info'));
+    for (let n = start; n && n !== document.documentElement; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(n).overflowY)) return n;
+    }
+    return null;
+  }
+
+  /** Back to the top of the list, with a scroll event so the game draws the rows there. */
+  function resetScroll(sc) {
+    sc.scrollTop = 0;
+    sc.dispatchEvent(new Event('scroll'));
+  }
+
+  /** Scrolls the planner's list (up and down only, never sideways) until `find()` returns a row. */
+  async function scrollToRow(root, find) {
+    const sc = listScroller(root);
+    if (!sc) return false;
+    const step = Math.max(40, Math.floor(sc.clientHeight * 0.7));
+    for (let top = 0; top <= sc.scrollHeight; top += step) {
+      sc.scrollTop = top;
+      for (let i = 0; i < 6; i++) { await sleep(40); if (find()) break; }
+      const row = find();
+      if (row) {
+        const r = row.getBoundingClientRect(), b = sc.getBoundingClientRect();
+        sc.scrollTop += r.top - b.top - b.height / 2 + r.height / 2;   // centre it
+        await sleep(80);
+        if (find()) return true;
+      }
+    }
+    resetScroll(sc);
+    return false;
+  }
+
+  /** Waits (up to `ms`) until the planner has drawn its list, instead of searching an empty one. A search
+   *  that is filtered on purpose has no rows, so that is not waited for. */
+  async function waitForList(ms) {
+    for (const end = Date.now() + ms; Date.now() < end;) {
+      const r = findPlanner();
+      const input = r && r.querySelector('.txt_search_in_towns input');
+      if (r && input && (input.value || r.querySelector('.units_info .helper_row[data-town_id]'))) return true;
+      await sleep(50);
+    }
+    return false;
+  }
+
+  /** Opens the city's form by clicking its row in the planner, like you would. This only selects the
+   *  row (nothing is added or sent). Returns { row } or { why: 'missing' | 'noopen' }. */
+  async function ensureSelected(c, retried) {
+    let row = openRow(c.id);
+    const ensT0 = Date.now();
+    dlog('ens.start', { city: c.name, id: c.id, retried: !!retried, alreadyOpen: !!row,
+      placeholders: (() => { const r = findPlanner(); return r ? r.querySelectorAll('.units_info .helper_row[data-town_id="' + c.id + '"]').length : 0; })() });
+    if (row) return { row };
+    // The planner window can be rebuilt while the game redraws a long list, so the planner is looked up again
+    // for every check instead of being remembered. A slow redraw (many cities) gets more time on each retry.
+    const getRoot = () => findPlanner();
+    // Only a row that is really drawn counts (it has its unit boxes). The game keeps a pool of row elements that
+    // still carry an old city id but are empty placeholders; clicking one does nothing and burns ~7 seconds.
+    const find = () => {
+      const r = getRoot();
+      if (!r) return null;
+      for (const el of r.querySelectorAll('.units_info .helper_row[data-town_id="' + c.id + '"]')) {
+        if (el.querySelector('.units_box')) return el;
+      }
+      return null;
+    };
+    // The planner only renders the rows that are on screen, so search for the city, then scroll to it.
+    // A name left in the search box by the previous Fill hides all other cities: empty it before scrolling.
+    let found = !!find();
+    for (let attempt = 0; attempt < 3 && !found; attempt++) {
+      const aT0 = Date.now();
+      const listed = await waitForList(attempt ? 3000 : 1500);
+      dlog('ens.waitList', { attempt, listed, ms: Date.now() - aT0 });
+      const r0 = getRoot();
+      if (!r0) { dlog('ens.noRoot', { attempt }); continue; }
+      if (await searchRow(r0, c, find, attempt + 1)) { dlog('ens.searchHit', { attempt, ms: Date.now() - aT0 }); found = true; break; }
+      dlog('ens.searchMiss', { attempt, ms: Date.now() - aT0 });
+      snap('searchMiss');
+      await clearSearch(getRoot());
+      if (await scrollToRow(getRoot() || r0, find)) { dlog('ens.scrollHit', { attempt, ms: Date.now() - aT0 }); found = true; break; }
+      dlog('ens.scrollMiss', { attempt, ms: Date.now() - aT0 });
+      await sleep(700 * (attempt + 1));
+    }
+    if (!found) {
+      dlog('ens.missing', { ms: Date.now() - ensT0 });
+      snap('missing');
+      const r1 = getRoot();
+      if (r1) { await clearSearch(r1); const sc1 = listScroller(r1); if (sc1) resetScroll(sc1); }
+      return { why: 'missing', diag: !r1 ? 'planner window not on screen' : !r1.querySelector('.txt_search_in_towns input') ? 'no search box' : 'search and scrolling found nothing' };
+    }
+    const root = getRoot();
+
+    // `clicked` is the row element that was clicked: when the game replaces it (a redraw), waiting longer is
+    // pointless, so give up on it at once and let the loop click the new one.
+    const waitOpen = async (ms, clicked) => {
+      for (const end = Date.now() + ms; Date.now() < end;) {
+        await sleep(50);
+        const r = openRow(c.id);
+        if (r) return r;
+        if (clicked && !clicked.isConnected) return null;
+      }
+      return null;
+    };
+
+    // Keep the row in the middle of the list while clicking: the game only reacts to rows it has drawn.
+    const centre = () => {
+      const t = find(), sc = listScroller(root);
+      if (!t || !sc) return;
+      const r = t.getBoundingClientRect(), bx = sc.getBoundingClientRect();
+      if (r.top < bx.top || r.bottom > bx.bottom) sc.scrollTop += r.top - bx.top - bx.height / 2 + r.height / 2;
+    };
+    // First the row's own click area, then the row itself. A row that is marked selected without its form
+    // open is clicked again from the second try on (that toggles it off and on), since a half-open row
+    // would otherwise never open.
+    const picks = [r => r.querySelector('.click_detection') || r, r => r, r => r.querySelector('td') || r,
+      r => r.querySelector('.click_detection') || r, r => r];
+    for (let i = 0; i < picks.length; i++) {
+      const target = find();
+      if (!target) break;
+      centre();
+      await sleep(60);
+      const t2 = find();
+      if (!t2) break;
+      if (!t2.classList.contains('selected') || i >= 1) fullClick(picks[i](t2));
+      const cT0 = Date.now();
+      row = await waitOpen(i === 0 ? 1500 : 1200, t2);
+      dlog('ens.click', { pick: i, opened: !!row, replaced: !t2.isConnected, ms: Date.now() - cT0 });
+      if (row) { dlog('ens.opened', { ms: Date.now() - ensT0 }); return { row }; }
+      if (!t2.isConnected) await settled(200, 1500);     // redrawn under the click: wait for the new list
+    }
+    let diag = '';
+    try {
+      const t = find();
+      diag = t ? ('row found, ' + (t.classList.contains('selected') ? 'selected' : 'not selected') + ', ' +
+        (t.querySelector('.plan_specification') ? 'form present but no time field' : 'no form')) : 'row vanished';
+      console.debug('[planner script] row did not open', c.id, t && t.className, diag);
+    } catch (e) { /* diagnostics only */ }
+    dlog('ens.noopen', { diag, retried: !!retried, ms: Date.now() - ensT0 });
+    snap('noopen');
+    if (!retried) {
+      // The list was probably redrawn under the clicks: start over from an empty search box.
+      await clearSearch(getRoot());
+      await settled(300, 2000);
+      return ensureSelected(c, true);
+    }
+    return { why: 'noopen', diag };
+  }
+
+  /** Scroll positions of an element and everything around it, so they can be put back after typing. */
+  function saveScroll(el) {
+    const list = [];
+    for (let n = el; n; n = n.parentElement) list.push([n, n.scrollLeft, n.scrollTop]);
+    const w = [pageWin.pageXOffset, pageWin.pageYOffset];
+    return () => {
+      list.forEach(([n, l, t]) => { if (n.scrollLeft !== l) n.scrollLeft = l; if (n.scrollTop !== t) n.scrollTop = t; });
+      if (pageWin.pageXOffset !== w[0] || pageWin.pageYOffset !== w[1]) pageWin.scrollTo(w[0], w[1]);
+    };
+  }
+
+  /** Selects "attack" or "support" in the row's form (the radio buttons next to the arrival time). */
+  async function setCommandType(row, type) {
+    const find = () => row.querySelector('.rb_attack_type .option[name="' + type + '"]');
+    const optEl = find();
+    if (!optEl) return false;
+    for (const pick of [e => e, e => e.querySelector('.pointer') || e]) {
+      if (find().classList.contains('checked')) return true;
+      fullClick(pick(find()));
+      await sleep(80);
+    }
+    return find().classList.contains('checked');
+  }
+
+  /** Changing the dropdown also switches the form that is open right now (not only later Fills). */
+  async function applyTypeToOpenForm() {
+    const root = findPlanner();
+    if (!root) return;
+    for (const row of Array.from(root.querySelectorAll('.helper_row.selected'))) {
+      if (row.querySelector('.rb_attack_type')) await setCommandType(row, state.type);
+    }
+  }
+
+  async function fillPlanner(c, opt, rowArg) {
+    const row = rowArg || openRow(c.id);
+    if (!row) {
+      return { ok: false, msg: 'Select ' + c.name + ' in the planner first (click its row so its form opens), then press Fill again.' };
+    }
+
+    const restoreScroll = saveScroll(row);
+    let bad = 0;
+    if (!(await setCommandType(row, state.type))) bad++;
+    const send = unitsToSend(c, opt);
+    for (const input of Array.from(row.querySelectorAll('.textboxes_row .textbox[data-unitid] input'))) {
+      const id = input.closest('.textbox').dataset.unitid;
+      const want = send.find(u => u.id === id);
+      const text = want ? String(want.amount) : '';
+      if (!text && !input.value) continue;   // nothing to type and nothing to clear
+      if (!(await typeInto(input, text, false))) bad++;
+    }
+
+    let when = '';
+    const limit = currentLimit();
+    if (state.mode === 'arrive' && limit && limit.arrive) {
+      const d = limit.arrive, spec = row.querySelector('.plan_specification');
+      const f = sel => spec.querySelector(sel + ' input');
+      for (const [sel, v] of [['.js-spinner-day', String(d.getUTCDate())], ['.js-spinner-month', String(d.getUTCMonth() + 1)],
+        ['.js-spinner-year', String(d.getUTCFullYear())], ['.js-spinner-time', fmtClock(d)]]) {
+        if (!(await typeInto(f(sel), v, true))) bad++;
+      }
+      when = ', arrival ' + d.getUTCDate() + '.' + (d.getUTCMonth() + 1) + '.' + d.getUTCFullYear() + ' ' + fmtClock(d);
+    }
+
+    restoreScroll();
+    const what = c.name + (opt.anchor ? ' + ' + opt.label : '') + (state.type === 'support' ? ' (support)' : '') + when;
+    if (bad) return { ok: false, msg: 'Some fields did not take the value for ' + what + '. Check the form.' };
+    const carry = carryCheck(c, opt);
+    const warn = !!(carry && carry.short > 0);
+    return {
+      ok: true, warn,
+      msg: 'Filled ' + what + '. Check the form, then press the planner\'s add button.' +
+        (warn ? ' Warning: the boats carry ' + carry.have + ' of ' + carry.need + ' units (short by ' + carry.short + ').' : ''),
+    };
+  }
+
+  let toastEl = null, toastTimer = null;
+  function toast(msg, good, ms) {
+    if (!toastEl) {
+      toastEl = document.createElement('div');
+      toastEl.className = 'apm-toast';
+      document.body.appendChild(toastEl);
+    }
+    toastEl.textContent = msg;
+    dlog('toast', { good: !!good, msg: String(msg).slice(0, 200) });
+    toastEl.classList.toggle('bad', !good);
+    toastEl.style.display = '';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, ms || 7000);
+  }
+
+  // A Fill that is not done at once covers the planner with a message, so the list jumping about while it
+  // is searched or reread does not look like the script failing.
+  let busyEl = null, busyRaf = 0;
+  /** Keeps the message on top of the planner window: measured again every frame, so it follows the window
+   *  when it is dragged, resized or maximised. */
+  function placeBusy() {
+    if (!busyEl) { busyRaf = 0; return; }
+    const root = findPlanner();
+    if (root) {
+      const r = root.getBoundingClientRect();
+      const st = busyEl.style;
+      const left = r.left + 'px', top = r.top + 'px', width = r.width + 'px', height = r.height + 'px';
+      if (st.left !== left) st.left = left;
+      if (st.top !== top) st.top = top;
+      if (st.width !== width) st.width = width;
+      if (st.height !== height) st.height = height;
+      if (st.display === 'none') st.display = 'flex';
+    } else {
+      busyEl.style.display = 'none';
+    }
+    busyRaf = requestAnimationFrame(placeBusy);
+  }
+  function showBusy(title, detail) {
+    const root = findPlanner();
+    if (!root) return;
+    if (!busyEl) {
+      busyEl = document.createElement('div');
+      busyEl.style.cssText = 'position:fixed;z-index:100002;box-sizing:border-box;display:flex;flex-direction:column;' +
+        'align-items:center;justify-content:center;gap:8px;padding:12px;text-align:center;background:#f3deaa;' +
+        'color:#3b2a0f;border:2px solid #c0a368;font:12px Verdana,sans-serif;';
+      busyEl.append(document.createElement('b'), document.createElement('span'));
+      document.body.appendChild(busyEl);
+    }
+    if (!busyRaf) placeBusy();
+    else { const r = root.getBoundingClientRect(); Object.assign(busyEl.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' }); }
+    busyEl.firstChild.textContent = title;
+    busyEl.lastChild.textContent = detail;
+  }
+  function hideBusy() {
+    if (busyRaf) { cancelAnimationFrame(busyRaf); busyRaf = 0; }
+    if (busyEl) { busyEl.remove(); busyEl = null; }
+  }
+
+  let filling = false;
+  let fillingName = '', fillingSince = 0;   // shown when Fill is pressed while another one still runs
+  /** The open city's form sits at the bottom of its row, and the settings bar makes the list shorter, so the
+   *  add button can end up half hidden. Scroll the list just far enough to show all of it. */
+  function revealAddButton() {
+    const root = findPlanner();
+    const row = root && root.querySelector('.units_info .helper_row.selected');
+    const btn = row && row.querySelector('.btn_add_plan');
+    const sc = root && listScroller(root);
+    if (!btn || !sc) return;
+    const over = btn.getBoundingClientRect().bottom - sc.getBoundingClientRect().bottom + 8;
+    if (over > 0) sc.scrollTop += over;
+  }
+
+  async function onFill(c, opt) {
+    if (filling) {
+      toast('Still filling ' + fillingName + ' (' + Math.round((Date.now() - fillingSince) / 1000) + ' s so far).', false, 4000);
+      return;
+    }
+    if (scanning) { toast('Still scanning the list - try again in a moment.', false, 3000); return; }
+    if (filling) return;
+    filling = true;
+    setOverlayHidden(true);   // out of the way right now, not only once the fill is done
+    fillingName = c.name; fillingSince = Date.now();
+    diag.fills++;
+    removeFilledBox();
+    dlog('fill.start', { city: c.name, id: c.id, option: opt.anchor ? opt.label : 'main' });
+    snap('fill.start');
+    const busyTimer = setTimeout(() => showBusy('Still working: opening ' + c.name + '...', 'Please wait, this can take a few seconds.'), 700);
+    try {
+      { const pr = findPlanner(); if (pr && !openRow(c.id) && listLooksBlank(pr) && !scanning) { await clearSearch(pr); const s0 = listScroller(pr); if (s0) resetScroll(s0); } }
+      // The list briefly shows other cities while the search and the row click settle: keep it out of sight.
+      // (A list filtered to one city does not scroll, so then hide the two row columns themselves.)
+      const plannerRoot = findPlanner();
+      const sc0 = listScroller(plannerRoot);
+      const hideEls = (sc0 ? [sc0] : plannerRoot ? [plannerRoot.querySelector('.units_info'), plannerRoot.querySelector('.town_info')] : [])
+        .filter(Boolean);
+      let sel;
+      try { sel = await ensureSelected(c); }
+      finally { hideEls.forEach(el => el.style.removeProperty('visibility')); }
+      // Did not open: reread the whole list (which has got a stuck Fill going again) and try this city once more.
+      if (!sel.row && sel.why === 'noopen') {
+        const trying = 'Still working: trying ' + c.name + ' again...';
+        showBusy(trying, 'It did not open the first time. Rereading the city list.');
+        diag.rescans++;
+        dlog('fill.rescan', { city: c.name, fillsDone: doneIds.size });
+        scanning = true;
+        try { await scanAll(p => showBusy(trying, 'Rereading the city list: ' + p + '%')); } catch (e) { console.debug('[planner script] scan failed', e); }
+        finally { scanning = false; }
+        showBusy(trying, 'Opening the city.');
+        await sleep(500);
+        sel = await ensureSelected(c);
+      }
+      let r;
+      if (sel.row) r = await fillPlanner(c, opt, sel.row);
+      else if (sel.why === 'missing') {
+        r = { ok: false, msg: c.name + ' did not show up in the planner list (' + (sel.diag || 'unknown') + '). Wait for the list to finish loading, or scroll to it, and press Fill again.' };
+      } else {
+        r = { ok: false, msg: 'The planner did not open ' + c.name + ' (' + (sel.diag || 'unknown') + '). Click its row yourself, then press Fill again.' };
+      }
+      dlog('fill.end', { ok: r.ok, warn: !!r.warn, ms: Date.now() - fillingSince, why: sel.why || null, diag: sel.diag || null });
+      if (!r.ok) { diag.fillFails++; snap('fill.fail'); }
+      toast(r.msg, r.ok && !r.warn, r.warn || !r.ok ? 12000 : undefined);
+      if (sel.row) { revealAddButton(); setTimeout(revealAddButton, 400); }   // the form can still grow a moment later
+      if (r.ok) {
+        setFilledBox(c, opt);
+        pending = { id: String(c.id), kind: opt.anchor ? opt.ids[0] : 'main' };
+        lastFilledId = pending.id;
+        skipIds.delete(pending.id);
+        lastKind = pending.kind;
+        closeOverlay();   // the overlay covers the planner, so get it out of the way
+        showNextBar();
+      } else if (sel.row) {
+        closeOverlay();   // the form is open but a field did not take: the planner must be visible to fix it
+      }
+    } finally {
+      clearTimeout(busyTimer);
+      hideBusy();
+      filling = false;
+      setOverlayHidden(false);   // still open (the fill needs another try): bring the cards back
+      recoverList();
+    }
+  }
+
+  // ---------- fill next ----------
+  // After a Fill the cards step aside and a small bar offers the next city, so working down a list is one
+  // click per city (plus the planner's own add button). A city counts as done when its add button is clicked.
+
+  let barEl = null;
+  function hideNextBar() {
+    if (barEl) { barEl.remove(); barEl = null; remeasureSoon(); }
+  }
+  /** The panel changes height when the Fill-next bar comes or goes and while its buttons are sized, so measure again a little later. */
+  function remeasureSoon() { [0, 80, 400].forEach(ms => setTimeout(schedule, ms)); }
+
+  /** The option to use for the next city: the same kind as the last Fill (main force or that anchor). */
+  function pickOption(entry) {
+    const opts = cityOptions(entry, state.anchorMax, currentLimit());
+    if (!opts.length) return null;
+    if (lastKind !== 'main') {
+      const same = opts.find(o => o.anchor && o.ids.includes(lastKind));
+      if (same) return same;
+    }
+    return opts.find(o => !o.anchor) || opts[0];
+  }
+
+  function nextCandidate() {
+    // Carry on after the last city filled (so a city skipped on purpose is not offered again), and only
+    // come back to earlier ones once the rest is used up.
+    const at = queueIds.indexOf(lastFilledId);
+    const order = at < 0 ? queueIds : queueIds.slice(at + 1).concat(queueIds.slice(0, at));
+    for (const id of order) {
+      if (doneIds.has(id) || skipIds.has(id) || (pending && pending.id === id)) continue;
+      const e = cache.has(id) ? withSirens(cache.get(id)) : null;
+      const opt = e && pickOption(e);
+      if (opt) return { e, opt };
+    }
+    return null;
+  }
+
+  // ---------- card of the filled city ----------
+  // After a Fill, the troops that were typed in are shown as a small card in the empty space under the city's name
+  // (left of its open form), so what is in the form can be checked at a glance. It stays (also after the command is
+  // added, then with a green border) until the next Fill starts, the list is reset or the planner closes.
+  let filledBox = null;   // { id, send, el }
+
+  function removeFilledBox() {
+    if (filledBox && filledBox.el) filledBox.el.remove();
+    filledBox = null;
+  }
+
+  function setFilledBox(c, opt) {
+    removeFilledBox();
+    const send = unitsToSend(c, opt).filter(u => u.amount > 0);
+    if (!send.length) return;
+    const el = document.createElement('div');
+    el.className = 'apm-fbox';
+    el.title = 'Troops filled into this command';
+    const inner = document.createElement('div');
+    inner.className = 'apm-fz';
+    el.appendChild(inner);
+    const groups = [send.filter(u => !NAVAL.includes(u.id)), send.filter(u => NAVAL.includes(u.id))].filter(g => g.length);
+    groups.forEach((group, gi) => {
+      if (gi) { const sep = document.createElement('div'); sep.className = 'apm-fsep'; inner.appendChild(sep); }
+      const grp = document.createElement('div');
+      grp.className = 'apm-fgrp';
+      group.forEach(u => {
+        const cell = document.createElement('div');
+        cell.className = 'apm-u';
+        cell.title = u.id;
+        const icon = document.createElement('div');
+        icon.className = 'unit_icon40x40 ' + u.id;
+        const amount = document.createElement('span');
+        amount.className = 'apm-n';
+        amount.textContent = String(u.amount);
+        cell.append(icon, amount);
+        grp.appendChild(cell);
+      });
+      inner.appendChild(grp);
+    });
+    filledBox = { id: String(c.id), send, el };
+    dlog('fbox.set', { id: c.id, units: send.length });
+    placeFilledBox();
+    [250, 800, 1800].forEach(ms => setTimeout(() => { if (filledBox && filledBox.el === el) placeFilledBox(); }, ms));
+  }
+
+  /** Puts the card under the city's name while its form is open; run() calls this again after every redraw. */
+  function placeFilledBox(rootArg) {
+    if (!filledBox) return;
+    const root = rootArg || findPlanner();
+    const el = filledBox.el;
+    if (!root) { if (el.parentElement) el.remove(); return; }
+    let host = null;
+    for (const info of root.querySelectorAll('.town_info .helper_row[data-town_id="' + filledBox.id + '"]')) {
+      if (info.querySelector('.town_box') && (info.getClientRects().length || !host)) host = info;
+    }
+    if (!host) { if (el.parentElement) el.remove(); return; }
+    // Absolutely placed in the row, straight under the city name and its time badge (the row is as tall as the
+    // open form, so appending the card would drop it to the bottom of the column).
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    if (el.parentElement !== host) host.appendChild(el);
+    const box = host.querySelector('.town_box');
+    if (!box) return;
+    // Below the lowest of the badge, the name box and the name link itself: a long name, or the tags that the
+    // map enhancer adds, wrap onto more lines and would otherwise run into the card.
+    let low = -Infinity;
+    for (const part of [box.querySelector('.apm-badge'), box.querySelector('.town_name_box'), box.querySelector('a.gp_town_link')]) {
+      if (part && part.getClientRects().length) low = Math.max(low, part.getBoundingClientRect().bottom);
+    }
+    if (low === -Infinity) low = box.getBoundingClientRect().top + 40;
+    const top = Math.max(0, Math.round(low - host.getBoundingClientRect().top + 10)) + 'px';
+    if (el.style.top !== top) el.style.top = top;
+  }
+
+  function showNextBar() {
+    hideNextBar();
+    if (!queueIds.length) return;
+    const bar = document.createElement('div');
+    bar.className = 'apm-nextbar';
+    // Fixed order and widths (info text last, truncated) so the buttons never jump between updates.
+    const info = document.createElement('span');
+    info.className = 'apm-nextinfo';
+    const cur = pending && cache.get(pending.id);
+    const done = queueIds.filter(id => doneIds.has(id)).length;
+    info.textContent = (cur ? 'Filled ' + cur.name + ' - add it in the planner. ' : '') + done + ' of ' + queueIds.length + ' added';
+    info.title = info.textContent;
+    bar.appendChild(info);
+    const next = nextCandidate();
+    if (next) {
+      const fillBtn = buildButton('Fill next: ' + next.e.name + (next.opt.anchor ? ' + ' + next.opt.label : ''),
+        () => onFill(next.e, next.opt), 320);
+      fillBtn.dataset.fit = fillBtn.querySelector('.apm-btn-label').textContent;   // keep the fixed width
+      fillBtn.classList.add('apm-nextfill');
+      bar.appendChild(fillBtn);
+    } else {
+      const gap = document.createElement('div');
+      gap.className = 'apm-nextgap';
+      bar.appendChild(gap);
+    }
+    if (next) {
+      bar.appendChild(buildButton('Skip', () => { skipIds.add(String(next.e.id)); showNextBar(); }, 56));
+    }
+    bar.appendChild(buildButton('Dismiss', hideNextBar, 70));
+    // Attach to the bottom of the planner's panel; the panel's ResizeObserver then shrinks the planner to fit.
+    const host = lastRoot && lastRoot.parentElement;
+    const panel = host && host.querySelector(':scope > .apm-rm-panel');
+    if (panel) {
+      panel.appendChild(bar);
+    } else {
+      bar.classList.add('apm-float');   // planner not found: fall back to the floating bar
+      document.body.appendChild(bar);
+    }
+    barEl = bar;
+    bar.querySelectorAll('.button_new').forEach(fitButton);
+    remeasureSoon();
+  }
+
+  // The planner's own add button is what really adds the command; only watch for it (never press it).
+  document.addEventListener('click', ev => {
+    const btn = ev.target && ev.target.closest && ev.target.closest('.btn_add_plan');
+    if (!btn || btn.classList.contains('disabled') || !pending) return;
+    doneIds.add(pending.id);
+    if (filledBox && filledBox.id === pending.id) filledBox.el.classList.add('added');
+    dlog('add', { id: pending.id, done: doneIds.size });
+    snap('add');
+    pending = null;
+    if (barEl) {
+      showNextBar();                                   // refresh the counts and offer the next city
+    }
+    recoverList(); setTimeout(recoverList, 2500);      // the game redraws the list after an add; fix a blank result
+  }, true);
+
+  function buildFillButton(c, opt, text) {
+    const b = buildButton(text, () => onFill(c, opt), 40);
+    b.classList.add('apm-fillbtn');
+    b.title = 'Type this into the planner form (you still press its add button)';
+    return b;
+  }
+
+  /** Size the card buttons to their label, then shrink them (zoom) so the time rows stay compact. */
+  function fitFillButtons(root) {
+    root.querySelectorAll('.apm-fillbtn:not(.apm-zoom)').forEach(b => {
+      fitButton(b);                              // measured at full size
+      if (b.dataset.fit) b.classList.add('apm-zoom');
+    });
+  }
+
+  // ---------- jumping to a city ----------
+  // Same approach as the Multi Checker script: use the game's own town-switch functions. A game town link
+  // (the gp_town_link class or a #hash link) would open the game's town popup menu instead, which is not
+  // wanted here, so the card links are plain "#" links that call the switch themselves.
+
+  function findTown(townId) {
+    const T = pageWin.ITowns;
+    if (typeof T?.getTown === 'function') {
+      const town = T.getTown(townId);
+      if (town) return town;
+    }
+    const towns = typeof T?.getTowns === 'function' ? T.getTowns() : null;
+    if (!towns) return null;
+    if (typeof towns.get === 'function') return towns.get(townId) || towns.get(String(townId)) || null;
+    return towns[townId] || towns[String(townId)] ||
+      Object.values(towns).find(t => String(typeof t.getId === 'function' ? t.getId() : t.id) === String(townId)) || null;
+  }
+
+  /** Switch to a town with the game's own functions. Returns the one that worked, or '' if none did. */
+  function switchToTown(townId) {
+    const n = Number(townId);
+    const id = Number.isFinite(n) ? n : townId;
+    try {
+      if (typeof pageWin.HelperTown?.townSwitch === 'function') { pageWin.HelperTown.townSwitch(id); return 'townSwitch'; }
+      if (typeof pageWin.HelperTown?.switchTown === 'function') { pageWin.HelperTown.switchTown(id); return 'switchTown'; }
+      const town = findTown(townId);
+      if (town && typeof pageWin.WMap?.mapJump === 'function') { pageWin.WMap.mapJump(town, true); return 'mapJump'; }
+    } catch (e) { /* fall through: reported by the caller */ }
+    return '';
+  }
+
+  /** The city name on a card: a link that jumps to the city. The cards stay open. */
+  function buildTownLink(c) {
+    if (!/^\d+$/.test(String(c.id))) {
+      const span = document.createElement('span');
+      span.textContent = c.name;
+      return span;
+    }
+    const a = document.createElement('a');
+    a.className = 'apm-town-link';
+    a.href = '#';
+    a.dataset.townId = String(c.id);
+    a.textContent = c.name;
+    a.title = 'Jump to ' + c.name;
+    a.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!switchToTown(c.id)) toast('Could not jump to ' + c.name + ': the game\'s town switch was not found.', false);
+    });
+    return a;
+  }
+
+  /** One city as a unit-strength card: its travel time(s), then land units on top and boats below.
+   *  The icons are the game's own CSS sprites (already loaded by the page), so building a card makes
+   *  no network requests. */
+  /** Turns the siren count of a card into a small input. Enter or leaving the box applies it, Esc cancels;
+   *  the full stock (or more) goes back to "send them all". */
+  function editSirens(cell, c, current, stock) {
+    if (cell.querySelector('input')) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = String(current);
+    input.style.cssText = 'position:absolute;left:0;right:0;bottom:0;width:100%;height:16px;box-sizing:border-box;padding:0 2px;' +
+      'font:bold 11px Verdana,sans-serif;text-align:center;z-index:3;border:1px solid #8a6a2c;background:#fff8dc;color:#3b2a0f';
+    let finished = false;
+    const finish = apply => {
+      if (finished) return;
+      finished = true;
+      const n = parseInt(input.value, 10);
+      input.remove();
+      if (apply && Number.isFinite(n) && n >= 1) {
+        if (n === stock) sirenSend.delete(String(c.id)); else sirenSend.set(String(c.id), n);
+        if (cardsRerender) cardsRerender();
+      }
+    };
+    input.addEventListener('keydown', ev => {
+      ev.stopPropagation();   // Esc here must not close the whole cards window
+      if (ev.key === 'Enter') finish(true);
+      else if (ev.key === 'Escape') finish(false);
+    });
+    input.addEventListener('click', ev => ev.stopPropagation());
+    input.addEventListener('blur', () => finish(true));
+    cell.appendChild(input);
+    input.focus();
+    input.select();
+  }
+
+  let cardsRerender = null;   // redraws the open cards window (set while it is open)
+  function buildCard(c) {
+    const slide = state.layout === 'slides';
+    const card = document.createElement('div');
+    card.className = slide ? 'apm-card slide' : 'apm-card';
+
+    const head = document.createElement('div');
+    head.className = 'apm-card-head';
+    const name = document.createElement('span');
+    name.className = 'apm-card-name';
+    name.appendChild(buildTownLink(c));
+    if (doneIds.has(String(c.id))) {
+      card.classList.add('done');
+      name.insertBefore(document.createTextNode('\u2713 '), name.firstChild);
+    }
+    head.appendChild(name);
+    const boostBtn = document.createElement('span');
+    const autoBoost = c.options.some(o => o.auto);
+    if (autoBoost) card.classList.add('needboost');
+    boostBtn.className = 'apm-boost-btn power_icon45x45 unit_movement_boost' + (isBoosted(c.id) || autoBoost ? ' on' : '');
+    boostBtn.title = autoBoost
+      ? 'This city only makes the time with the movement accelerator (+' + BOOST_PCT + '% speed). Click to lock it on.'
+      : 'Movement accelerator (+' + BOOST_PCT + '% speed) for this city only: click to switch ' + (isBoosted(c.id) ? 'off' : 'on');
+    boostBtn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const id = String(c.id);
+      state.boostIds = isBoosted(id) ? state.boostIds.filter(x => x !== id) : state.boostIds.concat(id);
+      save(); run();
+      if (cardsRerender) cardsRerender();
+    });
+    head.appendChild(boostBtn);
+    card.appendChild(head);
+
+    // One time line per option (the main force, then each anchor), each with its own Fill button on the
+    // right: the same layout for every city, with or without anchors.
+    const times = document.createElement('div');
+    times.className = 'apm-times';
+    if (!c.options.length) {
+      const row = document.createElement('div');
+      row.className = 'apm-time-row';
+      const label = document.createElement('span');
+      label.className = 'apm-time-label';
+      label.textContent = 'Nothing to send';
+      const t = document.createElement('span');
+      t.className = 'apm-card-time';
+      t.textContent = '-';
+      row.append(label, t);
+      times.appendChild(row);
+    }
+    c.options.forEach(o => {
+      const row = document.createElement('div');
+      row.className = 'apm-time-row';
+      const label = document.createElement('span');
+      label.className = 'apm-time-label';
+      label.textContent = (o.anchor ? '+ ' : '') + o.label;
+      label.title = o.label;
+      const t = document.createElement('span');
+      t.className = 'apm-card-time ' + o.status + (o.auto ? ' auto' : '');
+      if (o.sirens > 0) t.title = Math.min(o.sirens, SIREN_MAX) + ' sirens: ships +' + Math.round((sirenFactor(o.sirens) - 1) * 100) + '% speed';
+      t.textContent = o.time;
+      row.append(label, t, buildFillButton(c, o, 'Fill'));
+      times.appendChild(row);
+      if (o.leave) {
+        const leave = document.createElement('div');
+        leave.className = 'apm-time-leave';
+        leave.textContent = 'leave ' + o.leave;
+        times.appendChild(leave);
+      }
+      if (o.carry && o.carry.short > 0) {
+        const w = document.createElement('div');
+        w.className = 'apm-carry';
+        w.textContent = '\u26A0 boats carry ' + o.carry.have + ' of ' + o.carry.need + ' units';
+        w.title = 'Short by ' + o.carry.short + ' units of capacity' +
+          (o.carry.unknown.length ? ' (and the size of ' + o.carry.unknown.join(', ') + ' is unknown)' : '') +
+          '. Research bonuses may not be included.';
+        times.appendChild(w);
+      } else if (o.carry && o.carry.maybe) {
+        const w = document.createElement('div');
+        w.className = 'apm-carry unsure';
+        w.textContent = '? fits only with Berth';
+        w.title = 'Boats carry ' + o.carry.have + ' of ' + o.carry.need + ' units without the Berth research; the game did not say whether it is researched.';
+        times.appendChild(w);
+      } else if (o.carry && o.carry.unknown.length) {
+        const w = document.createElement('div');
+        w.className = 'apm-carry unsure';
+        w.textContent = '? capacity not checked';
+        w.title = 'The size of ' + o.carry.unknown.join(', ') + ' is unknown, so the boats could not be checked.';
+        times.appendChild(w);
+      }
+    });
+    if (autoBoost) {
+      const note = document.createElement('div');
+      note.className = 'apm-needboost';
+      note.textContent = 'Accelerator +' + BOOST_PCT + '%';
+      note.title = 'This city only makes the time with the movement accelerator';
+      times.insertBefore(note, times.firstChild);
+    }
+    if (!slide) card.appendChild(times);
+
+    // Cards: troops under the times. Slides: name | troops | times along one row.
+    const unitsHost = slide ? document.createElement('div') : card;
+    if (slide) unitsHost.className = 'apm-slide-units';
+    const { land, naval } = splitUnits(c);
+    [land, naval].forEach((group, gi) => {
+      if (!group.length) return;
+      if (gi === 1 && land.length) {
+        const sep = document.createElement('div');
+        sep.className = 'apm-card-sep';
+        unitsHost.appendChild(sep);
+      }
+      const grid = document.createElement('div');
+      grid.className = 'apm-grid';
+      group.forEach(u => {
+        const cell = document.createElement('div');
+        cell.className = 'apm-u';
+        cell.title = u.id;
+        const icon = document.createElement('div');
+        icon.className = 'unit_icon40x40 ' + u.id;
+        const amount = document.createElement('span');
+        amount.className = 'apm-n';
+        amount.textContent = String(u.amount);
+        cell.append(icon, amount);
+        if (u.id === 'siren') {
+          const stock = u.stock != null ? u.stock : u.amount;
+          cell.style.cursor = 'pointer';
+          const bonus = Math.round((sirenFactor(u.amount) - 1) * 100) + '% faster ships';
+          cell.title = u.amount > stock
+            ? 'what-if: ' + u.amount + ' sirens in the time (' + bonus + '), but the city has only ' + stock + '. Fill types ' + u.amount + '. Click to change.'
+            : 'siren: ' + u.amount + ' of ' + stock + ' sent (' + bonus + '). Click to change.';
+          if (u.amount < stock) cell.classList.add('edited');
+          if (u.amount > stock) cell.classList.add('over');
+          cell.addEventListener('click', ev => { ev.stopPropagation(); editSirens(cell, c, u.amount, stock); });
+        }
+        grid.appendChild(cell);
+      });
+      unitsHost.appendChild(grid);
+    });
+    if (slide) card.append(unitsHost, times);
+    return card;
+  }
+
+  // ---------- forum code ----------
+  // BBCode for the in-game forum: [town]id[/town] links, [color], and [table] in the game's own table
+  // syntax ([**] header row, [*] row, [||] header cell, [|] cell).
+
+  function troopsText(c) {
+    const { land, naval } = splitUnits(c);
+    const fmt = g => g.map(u => u.amount + ' ' + unitName(u.id)).join(', ');
+    return [fmt(land), fmt(naval)].filter(Boolean).join(' / ');
+  }
+
+  const STATUS_COLOUR = { ok: '#1f6b1f', late: '#9a2222' };
+  const bbSafe = text => String(text).replace(/[\[\]]/g, '');
+
+  function bbCity(c) {
+    if (/^\d+$/.test(String(c.id))) return '[town]' + c.id + '[/town]';
+    return '[b]' + bbSafe(c.name) + '[/b]';
+  }
+
+  /** One option's time, coloured by status, with its leave time in "Arrive by" mode. No labels, no unit names. */
+  function bbTimeOnly(o) {
+    const col = o.auto && o.status === 'ok' ? '#1f5fa5' : STATUS_COLOUR[o.status];
+    const time = col ? '[color=' + col + ']' + o.time + '[/color]' : o.time;
+    return time + (o.boost ? ' (+' + BOOST_PCT + '%)' : '') + (o.leave ? ' (leave ' + o.leave + ')' : '');
+  }
+
+  /** All travel-time options of a city on one line, with leave times in "Arrive by" mode. */
+  function bbTimes(c) {
+    if (!c.options.length) return '-';
+    if (state.timesOnly) return c.options.map(bbTimeOnly).join(' / ');
+    return c.options.map(o => {
+      const text = bbTimeOnly(o);
+      return c.options.length > 1 ? (o.anchor ? '+ ' : '') + bbSafe(o.label) + ': ' + text : text;
+    }).join(' / ');
+  }
+
+  function bbHeader() {
+    const lines = [];
+    if (target.id != null) lines.push('[b]Target:[/b] [town]' + target.id + '[/town]');
+    const t = state.time.trim();
+    if (t) lines.push(state.mode === 'arrive' ? '[b]Arrive by:[/b] ' + t : '[b]Max travel time:[/b] ' + t);
+    return lines.length ? lines.join('\n') + '\n' : '';
+  }
+
+  // The in-game notes refuse text with more than 500 "[" characters, so long forum code is cut into parts
+  // that each stay under that. Rows are never cut in half; every table part repeats the header row.
+  const BB_BRACKET_LIMIT = 480;  // a little under 500 as a safety margin
+  const bracketCount = str => (str.match(/\[/g) || []).length;
+
+  function bbSplit(first, rest, rows, suffix, joiner, measure = bracketCount, limit = BB_BRACKET_LIMIT) {
+    const parts = [];
+    let cur = [], pre = first;
+    const flush = () => {
+      if (!cur.length) return;
+      parts.push(pre + cur.join(joiner) + suffix);
+      pre = rest;
+      cur = [];
+    };
+    rows.forEach(r => {
+      if (cur.length && measure(pre + cur.join(joiner) + joiner + r + suffix) > limit) flush();
+      cur.push(r);
+    });
+    flush();
+    return parts.length ? parts : [first + suffix];
+  }
+
+  /** Returns an array of forum-code parts (one element when it all fits). */
+  function bbTable(cards) {
+    let head, rows;
+    if (state.timesOnly) {
+      // City | Time 1 | Time 2 | Time 3 ... one column per travel-time option, no labels or troops.
+      // A "|" ends every cell except the last of a row so the columns stay visually apart.
+      const cols = Math.max(1, ...cards.map(c => c.options.length));
+      const SEP = cols > 1 ? ' [color=#888888]|[/color]' : '';
+      const join = cells => cells.map((t, i) => t + (i < cells.length - 1 ? SEP : '')).join('[|]');
+      const names = ['City'].concat(Array.from({ length: cols }, (_, i) => cols > 1 ? 'Time ' + (i + 1) : 'Time'));
+      head = '[**]' + join(names).replace(/\[\|\]/g, '[||]') + '[/**]';
+      rows = cards.map(c => {
+        const cells = [bbCity(c)];
+        for (let i = 0; i < cols; i++) cells.push(c.options[i] ? bbTimeOnly(c.options[i]) : '-');
+        return '[*]' + join(cells) + '[/*]';
+      });
+    } else {
+      head = '[**]City[||]Time[||]Troops[/**]';
+      rows = cards.map(c =>
+        '[*]' + bbCity(c) + '[|]' + bbTimes(c) + '[|]' + (bbSafe(troopsText(c)) || '-') + '[/*]');
+    }
+    return bbSplit(bbHeader() + '[table]' + head, '[table]' + head, rows, '[/table]', '');
+  }
+
+  function bbList(cards) {
+    const lines = cards.map(c => {
+      if (state.timesOnly) return bbCity(c) + ' - ' + (c.options.length ? c.options.map(bbTimeOnly).join(' / ') : '-');
+      const troops = bbSafe(troopsText(c));
+      return bbCity(c) + ' - ' + bbTimes(c) + (troops ? '\n' + troops : '');
+    });
+    return bbSplit(bbHeader(), '', lines, '', state.timesOnly ? '\n' : '\n\n');
+  }
+
+  // ---------- image of the cards ----------
+  // Paints the cards view onto a canvas by reading the real layout of the overlay (positions, colours,
+  // fonts, sprite backgrounds, the Fill buttons), so the picture is the cards exactly as on screen.
+  // The game's sprite sheet is loaded with CORS first. The game's image server refuses that, so the sheet is
+  // then fetched once through the userscript manager (GM_xmlhttpRequest) and drawn from that copy.
+  const spriteCache = new Map();
+  const absUrl = u => { try { return new URL(u, location.href).href; } catch (e) { return u; } };
+
+  function loadImg(src, cors) {
+    return new Promise(resolve => {
+      const img = new Image();
+      if (cors) img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function gmBlobUrl(url) {
+    return new Promise(resolve => {
+      if (typeof GM_xmlhttpRequest !== 'function') { resolve(null); return; }
+      try {
+        GM_xmlhttpRequest({
+          method: 'GET', url, responseType: 'blob', timeout: 20000,
+          onload: r => resolve(r.status >= 200 && r.status < 300 && r.response ? URL.createObjectURL(r.response) : null),
+          onerror: () => resolve(null), ontimeout: () => resolve(null),
+        });
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function loadSprite(url) {
+    if (!spriteCache.has(url)) {
+      spriteCache.set(url, (async () => {
+        let img = await loadImg(url, !/^(data|blob):/.test(url));
+        if (!img && !/^(data|blob):/.test(url)) {
+          const blobUrl = await gmBlobUrl(url);
+          if (blobUrl) img = await loadImg(blobUrl, false);
+        }
+        return img;
+      })());
+    }
+    return spriteCache.get(url);
+  }
+
+  /** Split a CSS list on its top-level commas. */
+  function cssList(v) {
+    const out = [];
+    let depth = 0, cur = '';
+    for (const ch of v || '') {
+      if (ch === '(') depth++;
+      if (ch === ')') depth--;
+      if (ch === ',' && !depth) { out.push(cur.trim()); cur = ''; } else cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  const CSS_URL = /url\(\s*["']?([^"')]+?)["']?\s*\)/;
+
+  async function renderCardsImage(sheet) {
+    const sr = sheet.getBoundingClientRect();
+    const W = Math.ceil(sr.width), H = Math.ceil(sr.height);
+    const scale = Math.max(1, Math.min(2, 12000 / H, 12000 / W));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(W * scale);
+    canvas.height = Math.round(H * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.textBaseline = 'middle';
+
+    const rel = r => ({ x: r.left - sr.left, y: r.top - sr.top, w: r.width, h: r.height });
+    const num = v => parseFloat(v) || 0;
+    // CSS zoom (used on the small Fill buttons) scales what the browser draws but not the computed lengths.
+    const zoomOf = el => {
+      let z = 1;
+      for (let n = el; n && n !== sheet.parentElement; n = n.parentElement) z *= num(getComputedStyle(n).zoom) || 1;
+      return z;
+    };
+    const opacityOf = el => {
+      let o = 1;
+      for (let n = el; n && n !== sheet.parentElement; n = n.parentElement) o *= getComputedStyle(n).opacity === '' ? 1 : (num(getComputedStyle(n).opacity));
+      return o;
+    };
+    const SKIP = '.apm-nextbar, input, select, textarea, .apm-boost-btn:not(.on)';
+
+    // Load every image used as a background first, so the painting below is one straight pass.
+    const els = [sheet, ...sheet.querySelectorAll('*')];
+    const urls = new Set();
+    els.forEach(el => {
+      cssList(getComputedStyle(el).backgroundImage).forEach(l => { const m = CSS_URL.exec(l); if (m) urls.add(absUrl(m[1])); });
+      if (el.tagName === 'IMG' && el.src) urls.add(absUrl(el.src));
+    });
+    const sprites = new Map();
+    await Promise.all(Array.from(urls).map(async u => sprites.set(u, await loadSprite(u))));
+
+    const paintBackgroundImages = (cs, b, z) => {
+      const layers = cssList(cs.backgroundImage);
+      const poss = cssList(cs.backgroundPosition), sizes = cssList(cs.backgroundSize), reps = cssList(cs.backgroundRepeat);
+      const area = {
+        x: b.x + num(cs.borderLeftWidth) * z, y: b.y + num(cs.borderTopWidth) * z,
+        w: b.w - (num(cs.borderLeftWidth) + num(cs.borderRightWidth)) * z,
+        h: b.h - (num(cs.borderTopWidth) + num(cs.borderBottomWidth)) * z,
+      };
+      let drawn = false;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const m = CSS_URL.exec(layers[i]);
+        const img = m && sprites.get(absUrl(m[1]));
+        if (!img) continue;
+        const nw = img.naturalWidth * z, nh = img.naturalHeight * z;
+        let w = nw, h = nh;
+        const sz = (sizes[i % sizes.length] || 'auto').split(/\s+/);
+        if (sz[0] === 'cover' || sz[0] === 'contain') {
+          const k = (sz[0] === 'cover' ? Math.max : Math.min)(area.w / nw, area.h / nh);
+          w = nw * k; h = nh * k;
+        } else {
+          const dim = (t, full) => (t === 'auto' || t === undefined ? null : /%$/.test(t) ? full * num(t) / 100 : num(t) * z);
+          const sw = dim(sz[0], area.w), sh = dim(sz[1], area.h);
+          if (sw != null && sh != null) { w = sw; h = sh; }
+          else if (sw != null) { w = sw; h = nh * sw / nw; }
+          else if (sh != null) { h = sh; w = nw * sh / nh; }
+        }
+        const ps = (poss[i % poss.length] || '0% 0%').split(/\s+/);
+        const at = (t, free) => {
+          if (t === undefined) return free / 2;
+          if (t === 'left' || t === 'top') return 0;
+          if (t === 'right' || t === 'bottom') return free;
+          if (t === 'center') return free / 2;
+          return /%$/.test(t) ? free * num(t) / 100 : num(t) * z;
+        };
+        const ox = area.x + at(ps[0], area.w - w), oy = area.y + at(ps[1], area.h - h);
+        const rp = (reps[i % reps.length] || 'repeat').split(/\s+/);
+        const repX = rp[0] === 'repeat' || rp[0] === 'repeat-x';
+        const repY = rp[0] === 'repeat-y' || rp[0] === 'repeat' || rp[1] === 'repeat';
+        const starts = (o, from, len, step, rep) => {
+          if (!rep) return [o];
+          const out = [];
+          for (let t = from + ((((o - from) % step) + step) % step) - step; t < from + len; t += step) out.push(t);
+          return out;
+        };
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(area.x, area.y, area.w, area.h);
+        ctx.clip();
+        ctx.imageSmoothingEnabled = z !== 1;
+        for (const y of starts(oy, area.y, area.h, h, repY)) for (const x of starts(ox, area.x, area.w, w, repX)) ctx.drawImage(img, x, y, w, h);
+        ctx.restore();
+        drawn = true;
+      }
+      return drawn;
+    };
+
+    const parseShadows = (v, fallback, z) => cssList(v).filter(x => x && x !== 'none').map(sh => {
+      const col = /rgba?\([^)]*\)|#[0-9a-f]{3,8}/i.exec(sh);
+      const nums = sh.replace(col ? col[0] : '', '').match(/-?[\d.]+(?:px)?/g) || [];
+      return { color: col ? col[0] : fallback, x: num(nums[0]) * z, y: num(nums[1]) * z, blur: num(nums[2]) * z };
+    });
+
+    // Background of the whole sheet, then every element in document order.
+    ctx.fillStyle = getComputedStyle(sheet).backgroundColor;
+    ctx.fillRect(0, 0, W, H);
+
+    for (const el of els) {
+      if (el !== sheet && el.closest(SKIP)) continue;
+      const r = el.getBoundingClientRect();
+      if (el !== sheet && (r.width === 0 || r.height === 0)) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const b = rel(r);
+      const z = zoomOf(el);
+      ctx.save();
+      ctx.globalAlpha = opacityOf(el);
+
+      if (el !== sheet && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent') {
+        ctx.fillStyle = cs.backgroundColor;
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+      }
+      const hadImage = el !== sheet && cs.backgroundImage !== 'none' ? paintBackgroundImages(cs, b, z) : false;
+      if (el.tagName === 'IMG') {
+        const img = sprites.get(absUrl(el.src));
+        if (img) ctx.drawImage(img, b.x, b.y, b.w, b.h);
+      }
+      if (!hadImage && el.classList.contains('unit_icon40x40')) {
+        // The game's image could not be loaded: a plain box with the unit id instead.
+        ctx.fillStyle = '#6b5430';
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.fillStyle = '#f4e6bd';
+        ctx.font = 'bold 9px Verdana, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(((el.parentElement && el.parentElement.title) || '').replace(/_/g, ' ').slice(0, 7), b.x + b.w / 2, b.y + 14);
+      }
+      const bw = num(cs.borderTopWidth) * z;
+      if (bw > 0 && cs.borderTopStyle !== 'none') {
+        ctx.strokeStyle = cs.borderTopColor;
+        ctx.lineWidth = bw;
+        if (num(cs.borderLeftWidth) > bw + 0.5 && el.classList.contains('apm-card')) {
+          // thicker left edge (accent bar)
+          ctx.fillStyle = cs.borderLeftColor;
+          ctx.fillRect(b.x, b.y, num(cs.borderLeftWidth) * z, b.h);
+        }
+        if (num(cs.borderTopLeftRadius) > 0 || /%/.test(cs.borderTopLeftRadius)) {
+          const rad = /%/.test(cs.borderTopLeftRadius) ? Math.min(b.w, b.h) * num(cs.borderTopLeftRadius) / 100 : num(cs.borderTopLeftRadius) * z;
+          ctx.beginPath();
+          ctx.roundRect(b.x + bw / 2, b.y + bw / 2, b.w - bw, b.h - bw, Math.max(0, rad - bw / 2));
+          ctx.stroke();
+        } else {
+          ctx.strokeRect(b.x + bw / 2, b.y + bw / 2, b.w - bw, b.h - bw);
+        }
+      }
+      if (el.classList.contains('apm-u')) {
+        ctx.strokeStyle = '#5a4220';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(b.x - 0.5, b.y - 0.5, b.w + 1, b.h + 1);
+      }
+
+      // Text: each text node where the browser laid it out, cut with "…" where the page does the same.
+      for (const node of el.childNodes) {
+        if (node.nodeType !== 3 || !node.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const tr = range.getBoundingClientRect();
+        if (!tr.width) continue;
+        const t = rel(tr);
+        let text = node.textContent.replace(/\s+/g, ' ');
+        if (cs.whiteSpace === 'nowrap' || /^\s|\s$/.test(text)) text = text.trim();
+        ctx.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + (num(cs.fontSize) * z) + 'px ' + cs.fontFamily;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = cs.color;
+        // The nearest ancestor that clips this text (overflow hidden), and whether it shows an ellipsis.
+        let clipEl = null;
+        for (let n = el; n && n !== sheet; n = n.parentElement) {
+          if (getComputedStyle(n).overflow !== 'visible') { clipEl = n; break; }
+        }
+        ctx.save();
+        if (clipEl) {
+          const c = rel(clipEl.getBoundingClientRect());
+          ctx.beginPath();
+          ctx.rect(c.x, c.y, c.w, c.h);
+          ctx.clip();
+          const room = c.x + c.w - t.x;
+          if (getComputedStyle(clipEl).textOverflow === 'ellipsis' && (t.w > room + 0.2 || ctx.measureText(text).width > room + 0.2)) {
+            while (text.length > 1 && ctx.measureText(text + '\u2026').width > room) text = text.slice(0, -1);
+            text = text.trimEnd() + '\u2026';
+          }
+        }
+        const ty = t.y + t.h / 2 + 0.5;
+        // Text shadows (the unit counts have an outline made of four): the first listed sits on top.
+        parseShadows(cs.textShadow, cs.color, z).reverse().forEach(sh => {
+          ctx.shadowColor = sh.color;
+          ctx.shadowOffsetX = sh.x * scale;
+          ctx.shadowOffsetY = sh.y * scale;
+          ctx.shadowBlur = sh.blur * scale;
+          ctx.fillText(text, t.x, ty);
+        });
+        ctx.shadowColor = 'transparent';
+        ctx.shadowOffsetX = ctx.shadowOffsetY = ctx.shadowBlur = 0;
+        ctx.fillText(text, t.x, ty);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+    return canvas;
+  }
+
+  const canvasBlob = (canvas, type, quality) =>
+    new Promise((resolve, reject) => canvas.toBlob(b => (b ? resolve(b) : reject(new Error('toBlob failed'))), type, quality));
+
+  const OVERLAY_TITLE = 'Advanced Attack Planner V2';
+
+  /** Puts the cards panel in a window frame: a title bar and a trim around everything. The title bar's
+   *  texture, height and title font are read from the open native planner window when it has them, so the
+   *  two look alike; otherwise the built-in brown bar is used. */
+  function wrapInFrame(panel) {
+    panel.classList.add('apm-framed');
+    const frame = document.createElement('div');
+    frame.className = 'apm-ov-frame';
+    const head = document.createElement('div');
+    head.className = 'apm-ov-title';
+    const t = document.createElement('span');
+    t.textContent = OVERLAY_TITLE;
+    const x = document.createElement('span');
+    x.className = 'x';
+    x.textContent = '\u2715';
+    x.title = 'Close';
+    x.addEventListener('click', closeOverlay);
+    const m = document.createElement('span');
+    m.className = 'x';
+    m.textContent = '\u2013';
+    m.title = 'Minimize';
+    m.style.marginLeft = 'auto';
+    m.style.marginRight = '4px';
+    m.addEventListener('click', () => {
+      const hide = panel.style.display !== 'none';
+      panel.style.display = hide ? 'none' : '';
+      m.title = hide ? 'Restore' : 'Minimize';
+    });
+    head.append(t, m, x);
+    try {
+      const planner = document.querySelector('.attack_planner');
+      const nat = planner && planner.closest('.ui-dialog');
+      const bar = nat && nat.querySelector('.ui-dialog-titlebar');
+      const ttl = nat && nat.querySelector('.ui-dialog-title');
+      if (bar) {
+        // The header texture may sit on the title bar, on one of its pseudo elements, or on an element drawn
+        // behind it: take the first image that covers the bar's top-left corner and most of its width.
+        const br = bar.getBoundingClientRect();
+        const hasImg = cs => cs && cs.backgroundImage && cs.backgroundImage.indexOf('url(') >= 0;
+        let found = null;
+        const consider = (el, pseudo) => {
+          if (found) return;
+          const cs = getComputedStyle(el, pseudo || null);
+          if (!hasImg(cs)) return;
+          const r = el.getBoundingClientRect();
+          if (Math.abs(r.left - br.left) > 4 || Math.abs(r.top - br.top) > 4 || r.width < br.width * 0.8 || r.height > br.height + 40) return;
+          found = cs;
+        };
+        [bar, ...bar.querySelectorAll('*'), ...(nat ? nat.querySelectorAll('.ui-dialog-titlebar ~ *, .ui-widget-header') : [])]
+          .forEach(el => { consider(el); consider(el, '::before'); consider(el, '::after'); });
+        if (found) {
+          head.style.backgroundImage = found.backgroundImage;
+          head.style.backgroundRepeat = found.backgroundRepeat;
+          head.style.backgroundSize = found.backgroundSize;
+          head.style.backgroundPosition = found.backgroundPosition;
+          if (found.backgroundColor && found.backgroundColor !== 'rgba(0, 0, 0, 0)') head.style.backgroundColor = found.backgroundColor;
+        }
+        console.debug('[planner script] native header texture', found && found.backgroundImage);
+        if (bar.offsetHeight > 10) head.style.height = bar.offsetHeight + 'px';
+      }
+      if (ttl) {
+        const ts = getComputedStyle(ttl);
+        t.style.color = ts.color;
+        t.style.fontFamily = ts.fontFamily;
+        t.style.fontSize = ts.fontSize;
+        t.style.fontWeight = ts.fontWeight;
+        if (ts.textShadow && ts.textShadow !== 'none') t.style.textShadow = ts.textShadow;
+      }
+      if (nat) {   // the game's own frame trim, when it is drawn as a border image
+        const fs = getComputedStyle(nat);
+        if (fs.borderImageSource && fs.borderImageSource !== 'none') {
+          frame.style.borderImageSource = fs.borderImageSource;
+          frame.style.borderImageSlice = fs.borderImageSlice;
+          frame.style.borderImageWidth = fs.borderImageWidth;
+          frame.style.borderImageOutset = fs.borderImageOutset;
+          frame.style.borderImageRepeat = fs.borderImageRepeat;
+          frame.style.borderWidth = fs.borderTopWidth;
+          frame.style.boxShadow = 'none';
+        }
+      }
+    } catch (e) { console.debug('[planner script] could not copy the native title bar look', e); }
+    frame.append(head, panel);
+    return frame;
+  }
+
+  // ---- the cards in a real Grepolis window (native frame, title bar and close button) ----
+  let nativeWnd = null, nativePanel = null, nativeChrome = null, nativeW = 0, nativeH = 0;
+  let nativeWatch = null, nativeFitObs = null, nativeFitRaf = 0;
+  let nativeMin = false, nativeMinBtn = null;
+
+  function nativeWndEl() {
+    try {
+      if (nativeWnd && typeof nativeWnd.getJQElement === 'function') {
+        const j = nativeWnd.getJQElement();
+        if (j && j[0]) return j[0];
+      }
+    } catch (e) { /* fall through */ }
+    return nativePanel && nativePanel.closest('.ui-dialog, .js-window-main-container');
+  }
+
+  /** Size the window to its content (clamped to the screen) and keep it on screen; `center` also centres it. */
+  function fitNative(center) {
+    if (!nativeWnd || !nativePanel || !nativePanel.isConnected || !nativeChrome || !nativePanel.offsetWidth) return;
+    try {
+      const maxH = window.innerHeight - 24;
+      const sc = nativePanel.querySelector('.apm-ov-scroll');
+      if (sc) {
+        const other = nativePanel.offsetHeight - sc.offsetHeight;
+        sc.style.maxHeight = Math.max(160, maxH - nativeChrome.h - other) + 'px';
+      }
+      const w = Math.min(nativePanel.offsetWidth + nativeChrome.w, window.innerWidth - 16);
+      const h = Math.min(nativePanel.offsetHeight + nativeChrome.h, maxH);
+      if (Math.abs(w - nativeW) > 2) { nativeWnd.setWidth(w); nativeW = w; }
+      if (Math.abs(h - nativeH) > 2) { nativeWnd.setHeight(h); nativeH = h; }
+      const el = nativeWndEl();
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      let left = r.left, top = r.top;
+      if (center) { left = (window.innerWidth - r.width) / 2; top = (window.innerHeight - r.height) / 2; }
+      left = Math.max(8, Math.min(left, window.innerWidth - r.width - 8));
+      top = Math.max(8, Math.min(top, window.innerHeight - r.height - 8));
+      if (Math.abs(left - r.left) > 1) el.style.left = (parseFloat(el.style.left) || el.offsetLeft) + (left - r.left) + 'px';
+      if (Math.abs(top - r.top) > 1) el.style.top = (parseFloat(el.style.top) || el.offsetTop) + (top - r.top) + 'px';
+    } catch (e) { /* sizing is cosmetic */ }
+  }
+
+  /** Opens the game window and moves the panel into it. False when the game's window manager is not there. */
+  function openNativeCards(panel, hint) {
+    let wnd = null;
+    try {
+      const mgr = pageWin.Layout && pageWin.Layout.wnd;
+      if (!mgr || typeof mgr.Create !== 'function') return false;
+      const type = (pageWin.GPWindowMgr && pageWin.GPWindowMgr.TYPE_DIALOG) || mgr.TYPE_DIALOG;
+      wnd = mgr.Create(type, OVERLAY_TITLE);
+      if (!wnd) return false;
+      wnd.setContent('<div id="apmCardsHost"></div>');
+      nativeW = 900; nativeH = 600;
+      try { wnd.setWidth(nativeW); wnd.setHeight(nativeH); } catch (e) { /* default size */ }
+      const host = document.getElementById('apmCardsHost');
+      const area = host && host.closest('.gpwindow_content');
+      if (!host || !area) { wnd.close(); return false; }
+      host.removeAttribute('id');
+      // what the window's frame takes up around its content area, measured before anything is put in
+      nativeChrome = { w: Math.max(0, nativeW - area.clientWidth), h: Math.max(0, nativeH - area.clientHeight) };
+      for (let el = host; el; el = el.parentElement) {
+        el.style.overflow = 'hidden';
+        if (el === area) break;
+      }
+      panel.classList.add('apm-native');
+      hint.classList.add('apm-native-hint');
+      panel.appendChild(hint);
+      host.appendChild(panel);
+      nativeWnd = wnd;
+      nativePanel = panel;
+      return true;
+    } catch (e) {
+      try { if (wnd) wnd.close(); } catch (err) { /* already gone */ }
+      nativeWnd = null; nativePanel = null;
+      return false;
+    }
+  }
+
+  /** Minimise = the window shrinks to a small strip with a Restore button. This works on the panel's own
+   *  content, so it does not depend on what the game's title bar looks like. */
+  function setCardsMinimized(min) {
+    const panel = nativePanel || (overlayEl && overlayEl.querySelector('.apm-ov-panel'));
+    if (!panel) return;
+    nativeMin = !!min;
+    panel.classList.toggle('apm-minimized', nativeMin);
+    if (nativeMin) panel.querySelectorAll('.apm-min-strip .button_new').forEach(fitButton);
+    if (nativeMinBtn) nativeMinBtn.title = nativeMin ? 'Restore' : 'Minimize';
+    if (nativeWnd) { nativeH = 0; nativeW = 0; fitNative(false); }
+  }
+
+  // The cards window is a plain dialog, which the game does not register as minimizable (its minimize() does
+  // nothing). So the script puts its own entry into the game's minimized-windows bar, built from the same markup
+  // as the game's boxes, and hides / shows the window itself. Clicking the entry brings the window back.
+  let minEntry = null;   // { box, area, list, prevDisplay, frame }
+
+  function removeMinEntry() {
+    if (!minEntry) return;
+    const { box, area, list, prevDisplay, frame } = minEntry;
+    minEntry = null;
+    box.remove();
+    // The bar is only shown while it holds windows; give it back the way it was when ours was its only one.
+    if (area.isConnected && !list.children.length) area.style.display = prevDisplay;
+    if (frame && frame.isConnected) frame.style.removeProperty('display');
+  }
+
+  /** The game may rebuild its minimised-windows bar (when another window is minimised or restored), which
+   *  would delete our entry and leave the cards hidden with no way back. Put the entry back, or when the bar is
+   *  gone altogether, show the window again. */
+  function keepMinEntry() {
+    if (!minEntry || minEntry.box.isConnected) return;
+    const area = document.querySelector('.minimized_windows_area');
+    const list = area && area.querySelector('.windows_box .windows');
+    if (!list) { dlog('min.barGone'); restoreCards(); return; }
+    list.appendChild(minEntry.box);
+    minEntry.area = area;
+    minEntry.list = list;
+    if (area.style.display !== 'block') { minEntry.prevDisplay = area.style.display; area.style.display = 'block'; }
+    dlog('min.reattached');
+  }
+
+  /** Brings the cards back, from the game's bar or from the small fallback strip. */
+  function restoreCards() {
+    if (minEntry) {
+      removeMinEntry();
+      nativeMin = false;
+      if (nativeWnd) { nativeH = 0; nativeW = 0; fitNative(false); }
+    } else setCardsMinimized(false);
+  }
+
+  /** Minimise like the game's own windows: the window goes into the minimised-windows bar at the bottom of
+   *  the screen and comes back from there. When that bar is not on the page, the small strip with a Restore
+   *  button is used instead. */
+  function minimizeCards() {
+    if (minEntry) return;
+    const area = document.querySelector('.minimized_windows_area');
+    const list = area && area.querySelector('.windows_box .windows');
+    const frame = nativePanel && nativePanel.closest('.ui-dialog');
+    if (!list || !frame) { dlog('min.noBar', { area: !!area, list: !!list, frame: !!frame }); setCardsMinimized(true); return; }
+
+    const box = document.createElement('div');
+    box.className = 'box apm-minbox';
+    box.setAttribute('cid', 'apm-cards');
+    box.innerHTML = '<div class="box-left"></div><div class="box-right"></div><div class="box-middle">' +
+      '<div class="caption"></div><div class="btn_wnd close"></div><div class="btn_wnd maximize"></div></div>';
+    box.querySelector('.caption').textContent = 'Cards';
+    // The game's own click handling looks windows up by their id, which ours does not have, so these clicks stay here.
+    box.addEventListener('mousedown', ev => ev.stopPropagation());
+    box.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.target.closest('.btn_wnd.close')) closeOverlay(); else restoreCards();
+    });
+    list.appendChild(box);
+    minEntry = { box, area, list, prevDisplay: area.style.display, frame };
+    area.style.display = 'block';
+    frame.style.setProperty('display', 'none', 'important');
+    nativeMin = true;
+    dlog('min.hidden', { boxes: list.children.length });
+  }
+
+  /** Adds the game's own minimize link to the title bar: the same markup the game's windows use
+   *  (<a class="ui-dialog-titlebar-minimize ui-corner-all">) placed right after the close button, so the
+   *  game's CSS draws and positions it. If the game's CSS draws nothing for this window, the link gets a
+   *  look copied from the close button. Only the click is ours. */
+  function addNativeMinimize() {
+    try {
+      if (nativeMinBtn && nativeMinBtn.isConnected) return;
+      // The title bar belongs to the outer dialog, so search from the panel upward (the element the window
+      // object returns can be an inner container that does not hold the title bar).
+      const dlg = (nativePanel && nativePanel.closest('.ui-dialog')) || nativeWndEl();
+      if (!dlg) { dlog('min.noDialog'); return; }
+      const close = dlg.querySelector('.ui-dialog-titlebar-close');
+      const bar = (close && close.parentElement) || dlg.querySelector('.ui-dialog-titlebar');
+      if (!bar) { dlog('min.noBar', { dlg: dlg.className }); return; }
+
+      let btn = bar.querySelector('.ui-dialog-titlebar-minimize');
+      const existed = !!btn;
+      if (!btn) {
+        btn = document.createElement('a');
+        btn.href = '#';
+        btn.className = 'ui-dialog-titlebar-minimize ui-corner-all';
+        if (close) close.after(btn); else bar.appendChild(btn);
+      }
+      btn.style.removeProperty('display');   // in case the game hid it for this window type
+      btn.title = 'Minimize';
+
+      // Capture phase on the title bar: our handler runs first and stops the click, so it neither starts a
+      // window drag nor triggers a second minimise from a handler the game may have put on this link.
+      if (!bar._apmMin) {
+        bar._apmMin = true;
+        const hit = ev => {
+          if (!ev.target.closest || !ev.target.closest('.ui-dialog-titlebar-minimize')) return false;
+          ev.preventDefault();
+          ev.stopPropagation();
+          return true;
+        };
+        bar.addEventListener('mousedown', hit, true);
+        bar.addEventListener('click', ev => {
+          if (!hit(ev)) return;
+          if (nativeMin) restoreCards(); else minimizeCards();
+        }, true);
+      }
+      nativeMinBtn = btn;
+
+      // Is the link really drawn? If the game's CSS gave it no size or no picture, style it like the close button.
+      setTimeout(() => {
+        if (!btn.isConnected) return;
+        const r = btn.getBoundingClientRect(), cs = getComputedStyle(btn);
+        const drawn = r.width >= 8 && r.height >= 8 && cs.visibility !== 'hidden' &&
+          (cs.backgroundImage !== 'none' || btn.textContent.trim());
+        dlog('min.added', { existed, drawn, w: Math.round(r.width), h: Math.round(r.height), bg: cs.backgroundImage.slice(0, 60), pos: cs.position });
+        if (drawn) return;
+        const cr = close ? close.getBoundingClientRect() : null;
+        if (getComputedStyle(bar).position === 'static') bar.style.position = 'relative';
+        const br = bar.getBoundingClientRect();
+        const w = cr && cr.width ? Math.round(cr.width) : 26, h = cr && cr.height ? Math.round(cr.height) : 20;
+        btn.textContent = '\u2013';
+        btn.style.cssText = 'position:absolute;z-index:5;box-sizing:border-box;display:flex;align-items:center;' +
+          'justify-content:center;cursor:pointer;color:#fff;font:bold 14px Verdana,sans-serif;line-height:1;' +
+          'text-decoration:none;background:linear-gradient(#2b2118,#120d07);border:1px solid #c0a368;border-radius:2px;' +
+          'width:' + w + 'px;height:' + h + 'px;' +
+          'top:' + Math.round(cr ? cr.top - br.top : 4) + 'px;' +
+          'right:' + Math.round(cr ? br.right - cr.left + 3 : 40) + 'px;';
+      }, 150);
+    } catch (e) { dlog('min.error', { e: String(e) }); console.debug('[planner script] could not add the minimise button', e); }
+  }
+
+  function startNativeFit() {
+    fitNative(true);
+    addNativeMinimize();
+    setTimeout(addNativeMinimize, 300);
+    setTimeout(addNativeMinimize, 1200);
+    if (typeof ResizeObserver === 'function') {
+      nativeFitObs = new ResizeObserver(() => {
+        if (nativeFitRaf) return;
+        nativeFitRaf = requestAnimationFrame(() => { nativeFitRaf = 0; fitNative(false); });
+      });
+      nativeFitObs.observe(nativePanel);
+    }
+    // the window's own close button just removes it: notice that and clean up
+    nativeWatch = setInterval(() => { if (!nativePanel || !nativePanel.isConnected) closeOverlay(); else { addNativeMinimize(); keepMinEntry(); } }, 400);
+  }
+
+  let overlayEl = null, overlayKey = null;
+  /** Hides / shows the open cards window without closing it (Fill hides it at once so the planner is in view). */
+  function setOverlayHidden(hidden) {
+    if (minEntry && !hidden) return;   // minimised to the game's bar: only the bar entry brings it back
+    // Three ways at once, because the game can put the window's frame in more than one element: a class that
+    // a style rule turns into display:none for the whole frame, plus inline display on the frame and the panel.
+    document.documentElement.classList.toggle('apm-cards-hidden', !!hidden);
+    const frames = new Set();
+    try { if (nativeWnd) { const w = nativeWndEl(); if (w) frames.add(w); } } catch (e) { /* use the others */ }
+    if (nativePanel) {
+      const d = nativePanel.closest('.ui-dialog, .js-window-main-container');
+      if (d) frames.add(d);
+    }
+    if (!nativeWnd && overlayEl) frames.add(overlayEl);
+    frames.forEach(el => el.style.setProperty('display', hidden ? 'none' : '', hidden ? 'important' : ''));
+    if (!hidden) frames.forEach(el => el.style.removeProperty('display'));
+    dlog('cards.hide', { hidden: !!hidden, frames: frames.size, native: !!nativeWnd });
+  }
+  function closeOverlay() {
+    removeMinEntry();
+    if (nativeWatch) { clearInterval(nativeWatch); nativeWatch = null; }
+    if (nativeFitObs) { nativeFitObs.disconnect(); nativeFitObs = null; }
+    if (nativeWnd) {
+      const w = nativeWnd, connected = nativePanel && nativePanel.isConnected;
+      nativeWnd = null; nativePanel = null; nativeChrome = null; nativeMin = false; nativeMinBtn = null;
+      if (connected) { try { w.close(); } catch (e) { /* already closed */ } }
+    }
+    if (overlayEl) { overlayEl.remove(); overlayEl = null; }
+    cardsRerender = null;
+    if (overlayKey) { document.removeEventListener('keydown', overlayKey); overlayKey = null; }
+  }
+
+  let forumOpen = false;  // whether the forum-code section under the cards is expanded (kept between openings)
+
+  function showOverlay(entries) {
+    closeOverlay();
+    hideNextBar();
+    const ov = document.createElement('div');
+    ov.className = 'apm-ov';
+    ov.addEventListener('click', ev => { if (ev.target === ov) closeOverlay(); });
+
+    const sheet = document.createElement('div');
+    sheet.className = 'apm-sheet';
+    sheet.style.gridTemplateColumns = 'repeat(' + Math.min(entries.length, 4) + ', 188px)';
+    const scroller = document.createElement('div');
+    scroller.className = 'apm-ov-scroll';
+    scroller.appendChild(sheet);
+
+    const area = document.createElement('textarea');
+    area.className = 'apm-ov-code';
+    area.readOnly = true;
+
+    // (Re)build the cards and the forum code from the remembered cities, the current deadline, the anchor
+    // size and the sort / hide settings.
+    let format = 'table';
+    let parts = [''], partIdx = 0;  // forum code, cut into parts that fit the notes' bracket limit
+    const hiddenNote = document.createElement('span');
+    hiddenNote.className = 'apm-hidden-note';
+    // Totals of what Fill would send for the cards on screen (each city's main force, boats trimmed to what
+    // the troops need), under the cards.
+    const totalsEl = document.createElement('div');
+    totalsEl.className = 'apm-ov-totals';
+    const renderTotals = cards => {
+      const sum = new Map();
+      cards.forEach(c => {
+        const opt = c.options[0];
+        if (!opt) return;
+        unitsToSend(c, opt).forEach(u => sum.set(u.id, (sum.get(u.id) || 0) + u.amount));
+      });
+      totalsEl.textContent = '';
+      if (!sum.size) { totalsEl.style.display = 'none'; return; }
+      totalsEl.style.display = '';
+      const label = document.createElement('span');
+      label.className = 'apm-ov-totals-label';
+      label.textContent = 'Total units (' + cards.length + ' cities, main force):';
+      label.title = 'What Fill sends for the cards shown, each city with its main force. Anchors are not counted.';
+      totalsEl.appendChild(label);
+      const naval = id => NAVAL.includes(id);
+      Array.from(sum.entries()).sort((a, b) => naval(a[0]) - naval(b[0])).forEach(([id, amount]) => {
+        const cell = document.createElement('div');
+        cell.className = 'apm-u';
+        cell.title = id + ': ' + amount;
+        const icon = document.createElement('div');
+        icon.className = 'unit_icon40x40 ' + id;
+        const n = document.createElement('span');
+        n.className = 'apm-n';
+        n.textContent = String(amount);
+        cell.append(icon, n);
+        totalsEl.appendChild(cell);
+      });
+    };
+    const copyLabel = () => parts.length > 1 ? 'Copy part ' + (partIdx + 1) + '/' + parts.length : 'Copy forum code';
+    let copyBtn = null;
+    const showPart = () => {
+      area.value = parts[partIdx];
+      if (copyBtn) {
+        copyBtn.querySelector('.apm-btn-label').textContent = copyLabel();
+        if (copyBtn.offsetParent) fitButton(copyBtn);
+      }
+    };
+    const render = () => {
+      const limit = currentLimit();
+      let cards = entries.map(e => { const c = withSirens(e); return Object.assign({}, c, { options: cityOptions(c, state.anchorMax, limit) }); });
+      const isLate = c => !c.options.length || c.options.every(o => o.status === 'late');
+      const fastest = c => (c.options.length ? c.options[0].seconds : 1e12);
+      // Closest to the deadline: the slowest option that still makes it leaves the least spare time.
+      const slack = c => {
+        const ok = c.options.filter(o => o.status === 'ok');
+        return ok.length ? limit.remaining - Math.max(...ok.map(o => o.seconds)) : 1e12 + fastest(c);
+      };
+      let hidden = 0;
+      if (limit && state.late === 'hide') {
+        const kept = cards.filter(c => !isLate(c));
+        hidden = cards.length - kept.length;
+        cards = kept;
+      }
+      cards.sort(limit && state.sort === 'slack' ? (x, y) => slack(x) - slack(y) : (x, y) => fastest(x) - fastest(y));
+      queueIds = cards.map(c => String(c.id));
+      hiddenNote.textContent = hidden ? hidden + ' late hidden' : '';
+
+      const slides = state.layout === 'slides';
+      sheet.classList.toggle('slides', slides);
+      panel.classList.toggle('slides', slides);
+      sheet.style.gridTemplateColumns = slides ? '' : 'repeat(' + Math.max(1, Math.min(cards.length, 4)) + ', 188px)';
+      sheet.textContent = '';
+      if (!cards.length) {
+        const none = document.createElement('div');
+        none.className = 'apm-none';
+        none.textContent = 'All the selected cities miss the deadline.';
+        sheet.appendChild(none);
+      }
+      cards.forEach(c => sheet.appendChild(buildCard(c)));
+      renderTotals(cards);
+      fitFillButtons(sheet);
+      parts = format === 'table' ? bbTable(cards) : bbList(cards);
+      partIdx = Math.min(partIdx, parts.length - 1);
+      showPart();
+    };
+
+    // Strip attached to the bottom of the cards: anchor size on the left, forum code dropdown and
+    // Close on the right. The forum code itself folds out underneath.
+    const layoutDd = buildDropdown([{ value: 'cards', name: 'Cards' }, { value: 'slides', name: 'Slides' }],
+      () => state.layout, v => { state.layout = v; save(); render(); }, 80);
+    layoutDd.title = 'Cards: a grid of cards. Slides: one full-width row per city.';
+    const sortDd = buildDropdown([{ value: 'fast', name: 'Fastest first' }, { value: 'slack', name: 'Closest to deadline' }],
+      () => state.sort, v => { state.sort = v; save(); render(); }, 150);
+    const lateDd = buildDropdown([{ value: 'show', name: 'Late: show' }, { value: 'hide', name: 'Late: hide' }],
+      () => state.late, v => { state.late = v; save(); render(); }, 100);
+    const anchorBox = buildTextbox(String(state.anchorMax), '1', v => {
+      const n = parseInt(v, 10);
+      if (Number.isFinite(n) && n >= 0) { state.anchorMax = n; save(); render(); }
+    }, 40);
+    const anchor = document.createElement('div');
+    anchor.className = 'apm-ov-anchor';
+    anchor.title = 'Stacks of this many units or fewer count as anchors (e.g. 1 fire ship). 0 turns anchors off.';
+    const anchorLabel = document.createElement('span');
+    anchorLabel.textContent = 'Anchor stacks ≤';
+    anchor.append(anchorLabel, anchorBox);
+
+    copyBtn = buildButton('Copy forum code', async () => {
+      const label = copyBtn.querySelector('.apm-btn-label');
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(area.value);
+        label.textContent = 'Copied';
+        copied = true;
+      } catch (e) {
+        area.focus();
+        area.select();
+        label.textContent = 'Press Ctrl+C';
+      }
+      if (copied && parts.length > 1) partIdx = (partIdx + 1) % parts.length;  // next click copies the next part
+      if (area.value !== parts[partIdx]) area.value = parts[partIdx];
+      setTimeout(() => { label.textContent = copyLabel(); fitButton(copyBtn); }, 1800);
+    }, 130);
+    copyBtn.title = 'Copies the forum code. When it is too long for one note (500 "[" limit) it is split into parts; each click copies the next part.';
+    const dropBar = document.createElement('div');
+    dropBar.className = 'apm-ov-bar';
+    const timesLabel = () => 'Times only: ' + (state.timesOnly ? 'on' : 'off');
+    const timesBtn = buildButton(timesLabel(), () => {
+      state.timesOnly = !state.timesOnly;
+      save();
+      timesBtn.querySelector('.apm-btn-label').textContent = timesLabel();
+      fitButton(timesBtn);
+      render();
+    }, 110);
+    timesBtn.title = 'Leave the troops out of the forum code and show only the travel times';
+    dropBar.append(
+      buildButton('Table', () => { format = 'table'; partIdx = 0; render(); }, 70),
+      buildButton('List', () => { format = 'list'; partIdx = 0; render(); }, 70),
+      timesBtn,
+      copyBtn);
+    const drop = document.createElement('div');
+    drop.className = 'apm-ov-drop';
+    drop.append(dropBar, area);
+
+    const toggle = document.createElement('div');
+    toggle.className = 'dropdown default';
+    toggle.style.width = '120px';
+    toggle.innerHTML =
+      '<div class="border-left"></div><div class="border-right"></div>' +
+      '<div class="caption">Forum code</div><div class="arrow"></div>';
+    const setOpen = open => {
+      forumOpen = open;
+      drop.style.display = open ? '' : 'none';
+      // Buttons inside a hidden section cannot be measured, so size them once it is visible.
+      if (open) drop.querySelectorAll('.button_new').forEach(fitButton);
+    };
+    toggle.addEventListener('click', ev => { ev.stopPropagation(); setOpen(!forumOpen); });
+
+    const spacer = document.createElement('div');
+    spacer.className = 'apm-spacer';
+    const bar = document.createElement('div');
+    bar.className = 'apm-ov-bar';
+    // Picture of the cards. The clipboard only takes PNG, so Copy image puts a PNG there (it pastes into
+    // Discord, the forum editor and so on).
+    const makeImage = () => renderCardsImage(sheet);
+    const imgBtn = buildButton('Copy image', async () => {
+      const label = imgBtn.querySelector('.apm-btn-label');
+      const reset = () => setTimeout(() => { label.textContent = 'Copy image'; fitButton(imgBtn); }, 1800);
+      label.textContent = 'Drawing...';
+      try {
+        const canvas = await makeImage();
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': canvasBlob(canvas, 'image/png') })]);
+        label.textContent = 'Copied';
+      } catch (e) {
+        console.error('[Range Manager] copy image failed', e);
+        label.textContent = 'Failed';
+        toast('Could not copy the image (' + (e && e.message ? e.message : e) + ').', false);
+      }
+      fitButton(imgBtn);
+      reset();
+    }, 100);
+    imgBtn.title = 'Copy a picture of the cards to the clipboard (as PNG), ready to paste into Discord';
+    bar.append(anchor, layoutDd, sortDd, lateDd, hiddenNote, spacer, imgBtn, toggle, buildButton('Close', closeOverlay, 70));
+    const foot = document.createElement('div');
+    foot.className = 'apm-ov-foot';
+    foot.append(bar, drop);
+
+    const panel = document.createElement('div');
+    panel.className = 'apm-ov-panel';
+    const strip = document.createElement('div');
+    strip.className = 'apm-min-strip';
+    const stripText = document.createElement('span');
+    stripText.textContent = 'Attack cards (minimized)';
+    strip.append(stripText, buildButton('Restore', () => setCardsMinimized(false), 70));
+    panel.append(scroller, totalsEl, foot, strip);
+
+    const hint = document.createElement('div');
+    hint.className = 'apm-ov-hint';
+    hint.textContent = 'Fill opens the city in the planner and types its units into the form; you enter the arrival time yourself and press the add button. Click a siren stack to change how many sirens count (more than the city has is typed into the form as entered). Copy image puts a picture of the cards on the clipboard, or copy the forum code. Esc closes.';
+
+    // The game's own window when it can be opened (real frame and title bar); our own overlay otherwise.
+    const native = openNativeCards(panel, hint);
+    if (!native) {
+      ov.append(wrapInFrame(panel), hint);
+      document.body.appendChild(ov);
+    }
+    (native ? panel : ov).querySelectorAll('.button_new').forEach(fitButton);
+    setOpen(forumOpen);
+    render();
+    cardsRerender = render;
+    overlayEl = native ? panel : ov;
+    nativeMin = false;
+    if (native) startNativeFit();
+    overlayKey = ev => { if (ev.key === 'Escape') closeOverlay(); };
+    document.addEventListener('keydown', overlayKey);
+  }
+
+  function showCards() {
+    const entries = Array.from(checked).filter(id => cache.has(id)).map(id => cache.get(id));
+    if (!entries.length) { alert('Tick some cities first (or use "Check fits").'); return; }
+    showOverlay(entries);
+  }
+
+  function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+
+  // ---------- main update (idempotent: only touches the DOM when something changed) ----------
+
+  let scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => { scheduled = false; run(); });
+  }
+
+  /** Put the badge where it does not cover the city name or its tag: bottom-right first, then a
+   *  shorter text, then the top-right corner (beside the tick box). */
+  function placeBadge(badge, nameBox, full, compact) {
+    const tries = [[false, full]];
+    if (compact !== full) tries.push([false, compact]);
+    tries.push([true, full]);
+    if (compact !== full) tries.push([true, compact]);
+
+    let rects = [];
+    if (nameBox) {
+      const range = document.createRange();
+      range.selectNodeContents(nameBox);
+      // Line boxes of the name and tag only (ignore any tall block rectangles).
+      rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0 && r.height < 24);
+    }
+    for (const [top, text] of tries) {
+      badge.classList.toggle('apm-top', top);
+      setText(badge, text);
+      const b = badge.getBoundingClientRect();
+      const hit = rects.some(r => r.left < b.right + 2 && r.right > b.left - 2 && r.top < b.bottom && r.bottom > b.top);
+      if (!hit) return;
+    }
+    // Nothing fits cleanly: the last try (short text, top corner) stays.
+  }
+
+  // The game rebuilds the planner window as it is scrolled and filtered, so it can be missing from the page for
+  // a split second. Only when it stays gone are the overlay and the "Fill next" bar (which live outside the
+  // planner window) taken down. Ticks and read city data are left alone: they are reset when a planner opens.
+  let goneTimer = null;
+  let lastDialog = null;   // the game window that holds the planner, to tell closing it from the planner redrawing itself
+  // The "arrive by" clock ticks once a second, but only while a planner is open in that mode. run() starts and
+  // stops it, and run() is called when the planner appears or disappears, so there is no timer otherwise.
+  let arriveTimer = null;
+  function syncArriveTimer(root) {
+    const want = !!root && state.mode === 'arrive';
+    if (want && !arriveTimer) arriveTimer = setInterval(schedule, 1000);
+    else if (!want && arriveTimer) { clearInterval(arriveTimer); arriveTimer = null; }
+  }
+  function plannerGone() {
+    goneTimer = null;
+    if (findPlanner()) return;
+    closeOverlay();
+    hideNextBar();
+    removeFilledBox();
+  }
+
+  // Timing of run() (the pass that reads and decorates every row), so a slow planner shows up in the report.
+  let perfRoot = null, perfSeen = 0;
+  function run() {
+    const t0 = performance.now();
+    const root0 = findPlanner();
+    const fresh = !!root0 && root0 !== perfRoot;
+    if (fresh) { perfRoot = root0; perfSeen = t0; dlog('perf.plannerSeen', { rows: root0.querySelectorAll('.helper_row').length }); }
+    try { return runInner(); }
+    finally {
+      const ms = performance.now() - t0;
+      diag.runs = (diag.runs || 0) + 1;
+      diag.runMs = (diag.runMs || 0) + ms;
+      diag.runMax = Math.max(diag.runMax || 0, ms);
+      if (fresh) dlog('perf.firstRun', { ms: Math.round(ms) });
+      if (ms > 80) dlog('perf.slowRun', { ms: Math.round(ms), rows: root0 ? root0.querySelectorAll('.helper_row').length : 0, sinceOpen: Math.round(t0 - perfSeen) });
+    }
+  }
+  function runInner() {
+    const root = findPlanner();
+    syncArriveTimer(root);
+    if (root) hookPlannerEvents(root);
+    if (!root) {
+      if (overlayEl || barEl) {
+        // The planner window itself is gone: close the cards at once. Only when its content vanished while the
+        // window is still there (the planner redraws itself on a tab switch or Refresh) wait a moment first.
+        if (lastDialog && !lastDialog.isConnected) {
+          if (goneTimer) clearTimeout(goneTimer);
+          goneTimer = setTimeout(plannerGone, 0);
+        } else if (!goneTimer) {
+          goneTimer = setTimeout(plannerGone, 1500);
+        }
+      }
+      return;
+    }
+    if (goneTimer) { clearTimeout(goneTimer); goneTimer = null; }
+    lastDialog = root.closest('.ui-dialog');
+    injectStyle();
+
+    // Ticks and remembered city data belong to one list of cities. Start over when the planner is
+    // opened anew (another target) or when another city group is chosen.
+    const groupCaption = root.querySelector('.dd_town_groups .caption');
+    const group = groupCaption ? groupCaption.textContent.trim() : '';
+    if (root !== lastRoot || group !== lastGroup) {
+      resetAll();
+      lastRoot = root;
+      lastGroup = group;
+    }
+
+    const panel = ensurePanel(root);
+    ensureRefreshButton(root);
+    placeFilledBox(root);
+
+    const hSlider = findHSlider(root);
+    if (hSlider && !hSlider.classList.contains('apm-hs')) hSlider.classList.add('apm-hs');
+
+    syncClock();
+    const clockEl = panel.querySelector('.apm-rm-clock');
+    if (clockEl) {
+      const pc = clock.src === 'pc';
+      setText(clockEl, (pc ? 'PC clock ' : 'Server ') + fmtClock(new Date(wallNow())) + (pc ? ' (game clock not found)' : ''));
+      clockEl.classList.toggle('pc', pc);
+      clockEl.title = clock.src === 'page' ? 'Read from the clock in the game\'s top bar'
+        : clock.src === 'data' ? 'Computed from the game\'s clock data' : 'The game\'s server clock was not found, so your PC clock is used';
+    }
+
+    // An older copy of this script (old ap- class names), or one of the standalone scripts it now contains
+    // (Aanvalsplanner Add-on, Simulator Button), is running as well.
+    const legacy = !!document.querySelector('.ap-rm-panel, .ap-badge, .ap-cb, .hide-edit-on-attacks-tab, .gp_sim_wrap');
+    const verEl = panel.querySelector('.apm-rm-ver');
+    if (verEl) {
+      setText(verEl, 'v' + VERSION + (legacy ? ' - an older copy or a standalone add-on is also running, remove it in Tampermonkey' : ''));
+      verEl.classList.toggle('warn', legacy);
+    }
+    if (legacy && !warnedLegacy) {
+      warnedLegacy = true;
+      toast('An older copy of this script, or the standalone Aanvalsplanner Add-on / Simulator Button, is also installed. Remove it in Tampermonkey (Installed userscripts) and reload the game.', false, 20000);
+    }
+
+    const limit = currentLimit();
+    const targetLink = root.querySelector('.target_container a.gp_town_link[href^="#"]');
+    const targetIsland = targetLink ? islandOf(targetLink) : null;
+    target.id = targetLink ? townIdOf(targetLink) : null;
+    target.name = targetLink ? targetLink.textContent.trim() : '';
+
+    const infoRows = {};
+    // The game can keep a second, stale row for the same city (after scrolling a lot): decorate every one,
+    // so the visible one is never left bare.
+    root.querySelectorAll('.town_info .helper_row[data-town_id]').forEach(r => { (infoRows[r.dataset.town_id] = infoRows[r.dataset.town_id] || []).push(r); });
+
+    let ok = 0, considered = 0;
+    const seen = new Set();
+    root.querySelectorAll('.units_info .helper_row[data-town_id]').forEach(row => {
+      const box = row.querySelector('.units_box');
+      if (!box) return;
+      (infoRows[row.dataset.town_id] || []).forEach((info, idx) => {
+      const townBox = info.querySelector('.town_box');
+      if (!townBox) return;
+
+      let badge = townBox.querySelector('.apm-badge');
+      if (!badge) {
+        if (getComputedStyle(townBox).position === 'static') townBox.style.position = 'relative';
+        badge = document.createElement('div');
+        badge.className = 'apm-badge';
+        townBox.appendChild(badge);
+      }
+
+      const nameLink = townBox.querySelector('a.gp_town_link');
+      // The row uses the fastest option the cards would offer (the main force, anchors only slow it down),
+      // so a single slow anchor unit no longer marks a city late when its main force makes it.
+      const stock = readUnits(box, true).filter(u => u.amount > 0);
+      const route = autoRoute(routeFor(nameLink ? islandOf(nameLink) : null, targetIsland), stock, row.dataset.town_id);
+      const fastest = cityOptions({ id: row.dataset.town_id, units: stock, route }, state.anchorMax, limit)[0];
+      const eff = fastest ? { seconds: fastest.seconds, unit: fastest.label } : null;
+      const empty = !eff;
+      let status = 'none';
+      let full = route === 'sea' ? 'No boats' : 'No land units';
+      let compact = full;
+      let leaveAt = '';
+      let title = route === 'sea' ? 'No boats in this city' : 'No land units in this city';
+      if (eff) {
+        if (idx === 0) considered++;
+        full = compact = fmtDuration(eff.seconds);
+        title = (route === 'sea' ? 'By sea' : 'By land') + ', slowest unit: ' + eff.unit +
+          (fastest.auto ? ' (needs the movement accelerator)' : fastest.boost ? ' (accelerator on)' : '');
+        if (limit) {
+          if (eff.seconds <= limit.remaining) {
+            status = 'ok'; if (idx === 0) ok++;
+            if (limit.arrive) {
+              leaveAt = fmtClock(new Date(limit.arrive.getTime() - eff.seconds * 1000));
+              full += ' | leave ' + leaveAt;
+              title += ', leave at ' + leaveAt;
+            }
+          } else {
+            status = 'late';
+          }
+        }
+      }
+      if (badge.title !== title) badge.title = title;
+      badge.classList.toggle('ok', status === 'ok');
+      badge.classList.toggle('late', status === 'late');
+      badge.classList.toggle('apm-auto', status === 'ok' && !!(fastest && fastest.auto));
+      badge.classList.toggle('apm-empty', empty);
+      // Re-place only when the text or the name box changed (measuring forces a layout).
+      const nameBox = townBox.querySelector('.town_name_box');
+      const sig = full + '|' + compact + '|' + (nameBox ? nameBox.textContent + '|' + nameBox.clientWidth : '');
+      if (badge.dataset.sig !== sig) {
+        placeBadge(badge, nameBox, full, compact);
+        badge.dataset.sig = sig;
+      }
+      const townId = row.dataset.town_id;
+      seen.add(townId);
+      cache.set(townId, {
+        name: nameLink ? nameLink.textContent.trim() : townId,
+        href: nameLink ? (nameLink.getAttribute('href') || '') : '',
+        units: stock,
+        seconds: eff ? eff.seconds : null,
+        time: eff ? fmtDuration(eff.seconds) : '-',
+        status,
+        id: townId,
+        leave: leaveAt,
+        route,
+        auto: !!(fastest && fastest.auto),
+      });
+      ensureCheckbox(townBox);
+
+      // Late cities fade completely; cities with nothing to send fade only their name.
+      row.classList.toggle('apm-late', status === 'late' || empty);
+      info.classList.toggle('apm-late', status === 'late');
+      if (nameBox) nameBox.classList.toggle('apm-late', empty && status !== 'late');
+      });
+    });
+
+    // Cities scrolled out of view (and so not rendered) keep their last read units; re-judge them against
+    // the current time so the count and Check fits cover the whole list.
+    cache.forEach((c, id) => {
+      if (seen.has(id)) return;
+      const fastest = cityOptions({ id, units: c.units, route: c.route }, state.anchorMax, limit)[0];
+      if (!fastest) { c.seconds = null; c.time = '-'; c.status = 'none'; c.leave = ''; return; }
+      c.seconds = fastest.seconds;
+      c.auto = !!fastest.auto;
+      c.time = fmtDuration(fastest.seconds);
+      considered++;
+      c.leave = '';
+      c.status = 'none';
+      if (limit) {
+        if (fastest.seconds <= limit.remaining) {
+          c.status = 'ok'; ok++;
+          if (limit.arrive) c.leave = fmtClock(new Date(limit.arrive.getTime() - fastest.seconds * 1000));
+        } else {
+          c.status = 'late';
+        }
+      }
+    });
+
+    const exportLabel = panel.querySelector('.apm-rm-export .apm-btn-label');
+    if (exportLabel) setText(exportLabel, 'Show cards (' + checked.size + ')');
+    panel.querySelectorAll('.button_new').forEach(fitButton);
+    const statusEl = panel.querySelector('.apm-rm-status');
+    setText(statusEl, limit
+      ? ok + ' of ' + considered + ' make it'
+      : 'Set a time');
+  }
+
+  // ---------- drag the unit table sideways instead of using the slider ----------
+
+  /** The planner's horizontal slider (the one that actually has something to scroll), or null. */
+  function findHSlider(root) {
+    const all = Array.from(root.querySelectorAll('.scrollbar-native.horizontal'));
+    return all.find(e => e.classList.contains('apm-hs')) || all.find(e => e.scrollWidth > e.clientWidth + 2) || null;
+  }
+
+  // These listeners sit on the planner window itself (attached in run() once it exists), and the move/up listeners
+  // of a drag exist only for the length of that drag, so nothing listens on the page while the planner is closed.
+  // The wheel listener has to be non-passive to be able to cancel the scroll; being on the planner only, it
+  // holds up scrolling over the planner and nowhere else.
+  let drag = null;
+  function onDragMove(ev) {
+    if (!drag) return;
+    const dx = ev.clientX - drag.x;
+    if (!drag.moved) {
+      if (Math.abs(dx) < 5) return;           // a plain click on a row is not a drag
+      drag.moved = true;
+      document.body.classList.add('apm-dragging');
+    }
+    ev.preventDefault();
+    drag.sl.scrollLeft = drag.left - dx;      // the game follows the slider's scroll event
+  }
+  function swallowClick(ev) {                 // a drag must not also open the row it ended on
+    ev.stopPropagation();
+    ev.preventDefault();
+  }
+  function onDragEnd() {
+    document.removeEventListener('mousemove', onDragMove, true);
+    document.removeEventListener('mouseup', onDragEnd, true);
+    if (!drag) return;
+    if (drag.moved) {
+      document.addEventListener('click', swallowClick, { capture: true, once: true });
+      setTimeout(() => document.removeEventListener('click', swallowClick, true), 60);
+    }
+    document.body.classList.remove('apm-dragging');
+    drag = null;
+  }
+  function onPlannerMouseDown(ev) {
+    const t = ev.target;
+    if (ev.button !== 0 || !t || !t.closest) return;
+    const area = t.closest('.attack_planner .units_info, .attack_planner .units_header');
+    if (!area) return;
+    if (t.closest('input, textarea, select, button, a, .button_new, .dropdown, .textbox, .btn_add_plan')) return;
+    const sl = findHSlider(area.closest('.attack_planner'));
+    if (!sl) return;
+    if (drag) onDragEnd();
+    drag = { sl, x: ev.clientX, left: sl.scrollLeft, moved: false };
+    document.addEventListener('mousemove', onDragMove, true);
+    document.addEventListener('mouseup', onDragEnd, true);
+  }
+  // Shift + mouse wheel over the unit table also scrolls it sideways.
+  function onPlannerWheel(ev) {
+    if (!ev.shiftKey || !ev.target || !ev.target.closest) return;
+    const area = ev.target.closest('.attack_planner .units_info, .attack_planner .units_header');
+    const sl = area && findHSlider(area.closest('.attack_planner'));
+    if (!sl) return;
+    ev.preventDefault();
+    sl.scrollLeft += (ev.deltaY || ev.deltaX);
+  }
+  function hookPlannerEvents(root) {
+    if (root._apmHooked) return;
+    root._apmHooked = true;
+    root.addEventListener('mousedown', onPlannerMouseDown, true);
+    root.addEventListener('wheel', onPlannerWheel, { capture: true, passive: false });
+  }
+
+
+  // ---------- Aanvallen tab: edit icons ----------
+  // On the planner's "Aanvallen" tab (the list of added attacks) a toggle button hides or shows the edit icon
+  // of every attack, so one is not clicked by accident. It only changes how the list looks (a CSS class on the
+  // window); nothing is clicked or sent. The choice is remembered.
+  const EDIT_CLASS = 'apm-hide-edit';
+
+  /** Puts the button in the top bar of the attacks window, just left of the three sort buttons
+   *  (.rbtn_sort_attack_list). */
+  function placeEditButton(bar, btn) {
+    if (getComputedStyle(bar).position === 'static') bar.style.position = 'relative';
+    const opts = Array.from(bar.querySelectorAll('.sort_options .option')).filter(o => o.getBoundingClientRect().width);
+    const br = bar.getBoundingClientRect();
+    btn.style.position = 'absolute';
+    btn.style.zIndex = '5';
+    if (!opts.length) { btn.style.left = '4px'; btn.style.top = '4px'; return; }
+    const left = Math.min(...opts.map(o => o.getBoundingClientRect().left));
+    const top = Math.min(...opts.map(o => o.getBoundingClientRect().top));
+    const h = Math.max(...opts.map(o => o.getBoundingClientRect().height));
+    btn.style.left = Math.max(0, Math.round(left - br.left - btn.offsetWidth - 8)) + 'px';
+    btn.style.top = Math.round(top - br.top + (h - (btn.offsetHeight || 22)) / 2) + 'px';
+  }
+
+  function updateAttacksTab() {
+    // Both views that list attacks: the "Aanvallen" tab (.attacks) and the detail of one plan (.show_plan).
+    // They share one setting, so a toggle in one window is the same state in the other.
+    const views = document.querySelectorAll('.attack_planner.attacks, .attack_planner.show_plan');
+    if (views.length) injectStyle();   // the styles also have to be there when the planner tab itself is not on screen
+    views.forEach(view => {
+      view.classList.toggle(EDIT_CLASS, state.hideEdit);
+      const bar = view.querySelector('.bar');
+      let btn = view.querySelector('.apm-editbtn');
+      if (!bar) { if (btn) btn.remove(); return; }
+      if (btn && btn.parentElement !== bar) { btn.remove(); btn = null; }
+      if (!btn) {
+        btn = buildButton('', () => {
+          state.hideEdit = !state.hideEdit;
+          save();
+          updateAttacksTab();
+        }, 130);
+        btn.classList.add('apm-editbtn');
+        btn.title = 'Show or hide the edit icons in the list of attacks';
+        bar.appendChild(btn);
+      }
+      const label = btn.querySelector('.apm-btn-label');
+      const text = state.hideEdit ? 'Edit icons: hidden' : 'Edit icons: shown';
+      if (label.textContent !== text) { label.textContent = text; btn.dataset.fit = ''; }
+      fitButton(btn);
+      placeEditButton(bar, btn);
+    });
+  }
+  // ---------- plan shortcuts ----------
+  // The plans are listed as small tabs in the title bar, left of "Plannen | Aanvallen". Clicking one does what you
+  // would do by hand: go to the plan list if needed and click that plan's name. The names are remembered from
+  // the plan list whenever it is on screen.
+  const planKey = names => names.join('\u0001');
+
+  function planRows(dlg) {
+    return Array.from(dlg.querySelectorAll('tbody.plan_list tr.row_plan'));
+  }
+
+  function planName(row) {
+    const a = row.querySelector('.ap_caption_name');
+    return a ? a.textContent.trim() : '';
+  }
+
+  async function openPlan(dlg, name, index) {
+    const find = () => {
+      const rows = planRows(dlg);
+      return rows.find(r => planName(r) === name) || (rows.length === state.plans.length ? rows[index] : null);
+    };
+    if (!find()) {
+      const tab = dlg.querySelector('#attack_planer-index');
+      if (!tab) return;
+      fullClick(tab);
+      for (const end = Date.now() + 4000; Date.now() < end && !find();) await sleep(80);
+    }
+    const row = find();
+    const link = row && row.querySelector('.ap_caption_name');
+    if (link) fullClick(link);
+    else toast('Plan "' + name + '" was not found in the list of plans.', false, 4000);
+  }
+
+  function updatePlanShortcuts() {
+    document.querySelectorAll('.ui-dialog').forEach(dlg => {
+      const bar = dlg.querySelector('.ui-dialog-titlebar');
+      const menu = bar && bar.querySelector('.menu_wrapper');
+      if (!bar || !menu || !dlg.querySelector('#attack_planer-index')) return;
+      injectStyle();   // this window has no planner in it, so nothing else has added the styles yet
+      const rows = planRows(dlg);
+      if (rows.length) {
+        const names = rows.map(planName).filter(Boolean);
+        if (planKey(names) !== planKey(state.plans)) { state.plans = names; save(); }
+      }
+      let box = bar.querySelector('.apm-plans');
+      if (box) placePlanBox(bar, menu, box);   // the window may have moved or resized
+      const inPlan = !!dlg.querySelector('.attack_planner.show_plan');
+      const title = (bar.querySelector('.ui-dialog-title') || {}).textContent || '';
+      const current = inPlan ? title.replace(/^[^-]*-\s*/, '').trim() : '';
+      const sig = planKey(state.plans) + '|' + current;
+      if (box && box.dataset.sig === sig) return;
+      if (box) box.remove();
+      if (!state.plans.length) return;
+      box = document.createElement('div');
+      box.className = 'apm-plans';
+      box.dataset.sig = sig;
+      // Drawn with the script's own styles: a copy of the game's tab markup did not show up in this window.
+      state.plans.forEach((name, i) => {
+        const a = document.createElement('a');
+        a.href = '#';
+        a.title = name;
+        a.className = 'apm-plantab' + (name === current ? ' active' : '');
+        a.textContent = name;
+        a.addEventListener('click', ev => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openPlan(dlg, name, i);
+        });
+        box.appendChild(a);
+      });
+      box.addEventListener('wheel', ev => { box.scrollLeft += ev.deltaY; ev.preventDefault(); }, { passive: false });
+      bar.appendChild(box);
+      placePlanBox(bar, menu, box);
+    });
+  }
+
+  /** Puts the box in the title bar, right-aligned just left of the Plannen | Aanvallen menu, at the same height. */
+  function placePlanBox(bar, menu, box) {
+    if (getComputedStyle(bar).position === 'static') bar.style.position = 'relative';
+    const br = bar.getBoundingClientRect(), mr = menu.getBoundingClientRect();
+    if (!mr.width) return;
+    const titleEl = bar.querySelector('.ui-dialog-title');
+    const titleRight = titleEl ? titleEl.getBoundingClientRect().left + Math.min(titleEl.scrollWidth, titleEl.offsetWidth) : br.left;
+    box.style.cssText = 'position:absolute;float:none;margin:0;z-index:5;overflow:hidden;white-space:nowrap;' +
+      'display:flex;align-items:flex-end;' +
+      'top:' + Math.round(mr.top - br.top) + 'px;height:' + Math.round(mr.height) + 'px;' +
+      'right:' + Math.round(br.right - mr.left + 6) + 'px;' +
+      'max-width:' + Math.max(60, Math.round(mr.left - titleRight - 20)) + 'px;';
+  }
+
+  // ---------- conquest report: Simulator button ----------
+  // A "Simulator" button in a published conquest report opens the game's simulator with the attacking troops
+  // of that report filled in as the defenders (SIM_SIDE = 'att' fills the attacker side instead). The game's
+  // own simulator window does the work; nothing is sent by this script.
+  const SIM_SIDE = 'def';
+  const SIM_SKIP = new Set();   // units left out of the copy; empty = exact copy of the report
+  const REPORT_SELECTOR = '.fight_report_classic.conquest.published';
+  // Distance of the button from the right and bottom edge of the report box. Raise SIM_RIGHT_GAP if it
+  // covers the scrollbar, lower it if it sits too far left.
+  const SIM_RIGHT_GAP = 10;
+  const SIM_BOTTOM_GAP = 6;
+  const cloneInto = typeof window.cloneInto === 'function' ? window.cloneInto : x => x;
+
+  function readReportUnits(report) {
+    const units = {};
+    report.querySelectorAll('.report_units.report_side_attacker .report_unit').forEach(el => {
+      const cls = Array.from(el.classList).find(c => c.startsWith('unit_') && c !== 'unit_icon40x40');
+      const count = parseInt((el.querySelector('.place_unit_white') || {}).textContent, 10);
+      if (!cls || !count) return;
+      const name = cls.replace('unit_', '');
+      if (!SIM_SKIP.has(name)) units[name] = count;
+    });
+    return units;
+  }
+
+  // Expired conquests say "Deze verovering kan niet (meer) worden weergegeven." and have no unit icons.
+  function reportExpired(report) {
+    if (/kan niet \(meer\) worden weergegeven/i.test(report.textContent)) return true;
+    return !report.querySelector('.report_units.report_side_attacker .report_unit');
+  }
+
+  function openSimulator(units) {
+    if (!pageWin.PlaceWindowFactory || !pageWin.PlaceWindowFactory.openPlaceWindow) {
+      console.warn('[planner script] the simulator (PlaceWindowFactory) was not found');
+      return;
+    }
+    const params = {};
+    params[SIM_SIDE] = units;
+    try {
+      pageWin.PlaceWindowFactory.openPlaceWindow('simulator', cloneInto(params, pageWin));
+    } catch (e) {
+      console.error('[planner script] opening the simulator failed', e);
+    }
+  }
+
+  /** The box that clips this report: the nearest ancestor shorter than the report. Its parent is where the
+   *  button goes. Rejected when that parent holds more than one active report. */
+  function findReportBox(report) {
+    const reportH = report.offsetHeight;
+    for (let node = report.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+      if (node.clientHeight > 0 && node.clientHeight < reportH - 2) {
+        const host = node.parentElement;
+        if (!host || host === document.body || host === document.documentElement) return null;
+        const active = Array.from(host.querySelectorAll(REPORT_SELECTOR)).filter(r => !reportExpired(r));
+        return active.length === 1 ? { scroller: node, host } : null;
+      }
+    }
+    return null;
+  }
+
+  function createSimWrap(report) {
+    const wrap = document.createElement('div');
+    wrap.className = 'apm-sim-wrap';
+    wrap._report = report;
+    const btn = document.createElement('a');
+    btn.className = 'button apm-sim-btn';
+    btn.href = 'javascript:void(0)';
+    btn.style.cssText = 'float:none;display:inline-block;pointer-events:auto;';
+    btn.innerHTML = '<span class="left"><span class="right"><span class="middle">Simulator</span></span></span><span style="clear:both;"></span>';
+    // Capture phase, so the tracker or the game cannot swallow the click first.
+    btn.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openSimulator(readReportUnits(report));
+    }, true);
+    wrap.appendChild(btn);
+    report._apmSim = wrap;
+    return wrap;
+  }
+
+  function placeSimWrap(report, wrap) {
+    const box = findReportBox(report);
+    if (box) {
+      // Attached to the box around the report's scrolling area, so it does not scroll with the content.
+      const { scroller, host } = box;
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      const hr = host.getBoundingClientRect(), sr = scroller.getBoundingClientRect();
+      Object.assign(wrap.style, {
+        position: 'absolute', zIndex: '10', pointerEvents: 'none', textAlign: '', margin: '0', clear: '',
+        right: Math.max(0, hr.right - sr.right) + SIM_RIGHT_GAP + 'px',
+        bottom: Math.max(0, hr.bottom - sr.bottom) + SIM_BOTTOM_GAP + 'px',
+      });
+      if (wrap.parentElement !== host) host.appendChild(wrap);
+    } else {
+      // The report fits without scrolling (or no safe box was found): bottom right inside the report.
+      Object.assign(wrap.style, { position: 'static', right: '', bottom: '', clear: 'both', textAlign: 'right', margin: '6px 4px 4px 0' });
+      if (report.lastElementChild !== wrap) report.appendChild(wrap);
+    }
+  }
+
+  function updateSimButtons() {
+    // Drop buttons whose report was redrawn or removed.
+    document.querySelectorAll('.apm-sim-wrap').forEach(w => { if (!w._report || !w._report.isConnected) w.remove(); });
+    const reports = document.querySelectorAll(REPORT_SELECTOR);
+    if (reports.length) injectStyle();
+    reports.forEach(report => {
+      const existing = report._apmSim;
+      if (reportExpired(report)) { if (existing) existing.remove(); return; }
+      placeSimWrap(report, existing || createSimWrap(report));
+    });
+  }
+
+  // The small additions outside the planner window itself: edit-icon toggle, plan shortcuts, Simulator button.
+  function updateExtras() {
+    updateAttacksTab();
+    updatePlanShortcuts();
+    updateSimButtons();
+    fitWindow();
+  }
+
+  // ---------- wake-up: one filtered observer, no polling ----------
+  // The game changes its page all the time (clocks, tooltips, the map), so the observer looks at each change first
+  // and only does anything when it happened in, or added or removed, one of the windows this script works on:
+  // the planner (PLANNER_SEL), or any game window or report (EXTRAS_SEL). Everything else is ignored after one cheap
+  // ancestor check. There are no timers running in the background: the old 700 ms and 2 s intervals are gone.
+  const PLANNER_SEL = '.attack_planner';
+  const EXTRAS_SEL = '.attack_planner, .ui-dialog, .fight_report_classic';
+
+  function touches(rec, sel) {
+    const t = rec.target;
+    if (t && t.closest && t.closest(sel)) return true;
+    if (rec.type !== 'childList') return false;
+    for (const list of [rec.addedNodes, rec.removedNodes]) {
+      for (let i = 0; i < list.length; i++) {
+        const n = list[i];
+        if (n.nodeType === 1 && (n.matches(sel) || n.querySelector(sel))) return true;
+      }
+    }
+    return false;
+  }
+
+  let blankSeen = false;
+  setInterval(() => {
+    if (document.hidden) return;
+    const root = findPlanner();
+    if (!root || scanning || filling) { blankSeen = false; return; }
+    const blank = listLooksBlank(root);
+    if (blank && !blankSeen) { blankSeen = true; dlog('watch.blank'); snap('watch.blank'); }
+    else if (!blank && blankSeen) { blankSeen = false; dlog('watch.recovered'); }
+  }, 3000);
+
+  let editQueued = false;
+  function queueExtras() {
+    if (editQueued) return;
+    editQueued = true;
+    requestAnimationFrame(() => { editQueued = false; updateExtras(); });
+  }
+
+  // Self-repair: the game draws rows in two steps and reuses row elements while scrolling, so a row can end up
+  // without our badge or tick box after the last page change. One check, 700 ms after a change inside the planner
+  // (not a repeating timer): the check runs again after the next change, so it is only ever armed by activity.
+  let repairTimer = null;
+  function armRepair() {
+    if (repairTimer) return;
+    repairTimer = setTimeout(() => { repairTimer = null; if (needsRepair()) schedule(); }, 700);
+  }
+
+  new MutationObserver(records => {
+    let planner = false, extras = false;
+    for (const rec of records) {
+      if (!planner && rec.type === 'childList' && touches(rec, PLANNER_SEL)) planner = true;   // the planner only cares about added or removed rows, not class changes
+      if (!extras && touches(rec, EXTRAS_SEL)) extras = true;
+      if (planner && extras) break;
+    }
+    if (planner) { schedule(); armRepair(); }
+    if (extras) queueExtras();
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+
+  // What the 2 s interval used to catch: a game window being moved, resized or maximised, or the browser window
+  // being resized, changes where the buttons have to sit but adds nothing to the page.
+  window.addEventListener('resize', queueExtras);
+  document.addEventListener('mouseup', ev => {
+    if (!ev.target || !ev.target.closest || !ev.target.closest('.ui-dialog')) return;
+    queueExtras();
+    setTimeout(queueExtras, 300);             // a maximise or restore can settle a moment later
+  }, true);
+
+  updateExtras();
+  schedule();   // the planner may already be open when the script loads
+
+  // Self-repair: the game draws rows in two steps and reuses row elements while scrolling, so a row can
+  // end up without our badge or tick box (or with a tick that does not match) after the last page change.
+  // When that is the case, read the list again.
+  function healBlankList(root) {
+    const sc = listScroller(root);
+    if (!sc || sc.scrollTop <= 0 || root.querySelector('.units_info .helper_row')) return false;
+    const box = root.querySelector('.txt_search_in_towns input');
+    if (box && box.value) return false;           // a search with no match is supposed to look empty
+    resetScroll(sc);
+    return true;
+  }
+
+  function needsRepair() {
+    const root = findPlanner();
+    if (!root || scanning || filling) return false;
+    if (healBlankList(root)) return false;
+    const hasUnits = new Set();
+    root.querySelectorAll('.units_info .helper_row[data-town_id]').forEach(r => { if (r.querySelector('.units_box')) hasUnits.add(r.dataset.town_id); });
+    for (const info of root.querySelectorAll('.town_info .helper_row[data-town_id]')) {
+      const id = info.dataset.town_id;
+      const box = info.querySelector('.town_box');
+      if (!box || !hasUnits.has(id)) continue;
+      const cb = box.querySelector('.apm-cb');
+      if (!cb || !box.querySelector('.apm-badge')) return true;
+      if (cb.checked !== checked.has(id)) return true;
+    }
+    return false;
+  }
+})();
