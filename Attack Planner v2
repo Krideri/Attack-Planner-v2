@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Grepolis Advanced Attack Planner V2
 // @author       Krideri
-// @version      1.4.4
+// @version      1.4.7
 // @description  Adds travel times to the Attack Planner, marks which cities make your time limit, and fills the planner form for the cities you pick. Also shows the selected cities as cards (forum code or image), plan shortcuts and an edit-icon toggle in the attack windows, a Simulator button in conquest reports, and a sound alert when a planned attack is due.
 // @match        *://*.grepolis.com/game/*
 // @grant        GM_xmlhttpRequest
@@ -17,7 +17,7 @@
   // objects (ITowns, GameData, HelperTown ...) are read from the page's real window instead.
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  const VERSION = '1.4.4';
+  const VERSION = '1.4.7';
 
   /** The planner window where troops are filled in. The game has other windows with the same
    *  .attack_planner class (the plans and attacks lists); only the one with the city lists counts. */
@@ -611,6 +611,12 @@
       .apm-u { position:relative; width:40px; height:40px; box-shadow:0 0 0 1px #5a4220; }
       .apm-card.slide .apm-times.apm-typed { display:flex; align-items:center; gap:8px; }
       .ui-dialog.apm-planner-hidden { display:none !important; }
+      .apm-ov-panel.planned .apm-card.slide { grid-template-columns:128px minmax(0,1fr) 256px; }
+      .apm-ov-panel.planned .apm-slide-units { flex-wrap:nowrap; padding:4px 6px; }
+      .apm-ov-panel.planned .apm-times.apm-typed { gap:5px; padding:4px 6px; }
+      .apm-ov-panel.planned .apm-time-label { overflow:visible; }
+      .apm-ov-panel.planned .apm-time-row { gap:8px; }
+      .apm-ov-panel.planned .apm-ov-foot .apm-ov-bar { flex-wrap:nowrap; }
       .apm-type-icon { flex:none; }
       .apm-send-icon { flex:none; cursor:pointer; }
       .apm-send-icon:hover { filter:brightness(1.15); }
@@ -3729,7 +3735,7 @@
       icon.style.cssText = a.icon;
       icon.title = a.type;
       const lines = div('apm-type-lines');
-      [['Departure', a.leave.text], ['Arrival (' + a.type.toLowerCase() + ')', a.arrive.text]].forEach(([label, value], i) => {
+      [['Departure', a.leave.text], ['Arrival', a.arrive.text]].forEach(([label, value], i) => {
         const row = div('apm-time-row');
         const time = div('apm-card-time', value);
         if (i === 0 && a.leave.sort !== Infinity) departures.push([time, a.leave.sort]);
@@ -3769,28 +3775,31 @@
     const codeBtn = buildButton(codeLabel(), feedback(() => codeBtn, codeLabel, async () => {
       await navigator.clipboard.writeText(parts[part]);
       part = (part + 1) % parts.length;
-    }), 130);
+    }), 126);
     const imgBtn = buildButton('Copy image', feedback(() => imgBtn, () => 'Copy image', async () => {
       showSends(false);   // buttons do not belong in the picture
       let canvas;
       try { canvas = await renderCardsImage(sheet); } finally { showSends(state.sendIcon); }
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': canvasBlob(canvas, 'image/png') })]);
-    }), 100);
+    }), 96);
     const sendDd = buildDropdown(
       [{ value: true, name: 'Sword icon: on' }, { value: false, name: 'Sword icon: off' }],
-      () => state.sendIcon, v => { state.sendIcon = v; save(); showSends(v); }, 130);
+      () => state.sendIcon, v => { state.sendIcon = v; save(); showSends(v); }, 118);
     const sizeDd = buildDropdown(
       [{ value: 'full', name: 'Size: full' }, { value: 'medium', name: 'Size: medium' }, { value: 'small', name: 'Size: small' }],
-      () => state.size, v => { state.size = v; save(); applySize(); }, 110);
+      () => state.size, v => { state.size = v; save(); applySize(); }, 112);
     const bar = div('apm-ov-bar');
-    bar.append(sizeDd, sendDd, codeBtn, imgBtn, buildButton('Close', closeOverlay, 70));
+    bar.append(sizeDd, sendDd, codeBtn, imgBtn, buildButton('Close', closeOverlay, 62));
     const foot = div('apm-ov-foot');
     foot.appendChild(bar);
 
-    const panel = div('apm-ov-panel slides');
+    const panel = div('apm-ov-panel slides planned');
     const strip = div('apm-min-strip');
     strip.append(div('', 'Planned attacks (minimized)'), buildButton('Restore', () => setCardsMinimized(false), 70));
     panel.append(title, scroller, totals, foot, strip);
+    // name column + the longest unit row (never wrapped) + times, but wide enough for the buttons
+    const most = Math.max(...attacks.map(a => a.units.length), sum.size - 3);
+    panel.style.width = 'min(96vw, ' + Math.max(660, 128 + most * 43 + 16 + 256 + 40) + 'px)';
     const hint = div('apm-ov-hint', 'The planned attacks on this target, earliest departure first. Esc closes.');
     const applySize = () => {
       if (nativeWnd) fitNative(true);
