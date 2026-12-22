@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         Grepolis Advanced Attack Planner V2
 // @author       Krideri
-// @version      1.4.9
+// @version      1.5.0
 // @description  Adds travel times to the Attack Planner, marks which cities make your time limit, and fills the planner form for the cities you pick. Also shows the selected cities as cards (forum code or image), plan shortcuts and an edit-icon toggle in the attack windows, a Simulator button in conquest reports, and a sound alert when a planned attack is due.
 // @match        *://*.grepolis.com/game/*
+// @updateURL    https://raw.githubusercontent.com/Krideri/Attack-Planner-v2/main/attack-planner-v2.user.js
+// @downloadURL  https://raw.githubusercontent.com/Krideri/Attack-Planner-v2/main/attack-planner-v2.user.js
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      gpnl.innogamescdn.com
@@ -17,7 +19,7 @@
   // objects (ITowns, GameData, HelperTown ...) are read from the page's real window instead.
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  const VERSION = '1.4.9';
+  const VERSION = '1.5.0';
 
   /** The planner window where troops are filled in. The game has other windows with the same
    *  .attack_planner class (the plans and attacks lists); only the one with the city lists counts. */
